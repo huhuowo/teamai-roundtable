@@ -1,7 +1,4 @@
-# AI 圆桌 · 多 CLI 智能体协作台（草稿）
-
-> **状态：草稿，未发布。** 本文件随发布闸门推进更新；闸门未全过之前不推送。
-> 闸门：① `tools/scan-hardcoded.mjs` 归零 ② 配置外置 ③ 全新目录真派一张可写卡 ④ `tools/scan-privacy.mjs` 归零 ⑤ 用户确认后推送。
+# AI 圆桌 · 多 CLI 智能体协作台
 
 把本机已经装好的几家命令行智能体（Claude Code、Codex、Gemini 系 CLI、DeepSeek 系 CLI 等）请进同一个网页会议室：可以像群聊一样自由讨论，也可以开任务卡，让指定成员干活、指定成员验收，过程全程留痕、可恢复。
 
@@ -121,4 +118,4 @@ node test/run-all.mjs
 
 ## 许可
 
-> 待定（发布前由用户确认）。
+[MIT](LICENSE)
