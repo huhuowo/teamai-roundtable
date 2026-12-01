@@ -9,6 +9,7 @@ export function beginRoundtableTurn({ meeting, member, root, publish, task = nul
   const tools = new Set();
   let hasOutput = false;
   let queued = false;
+  let warnedDraftWrite = false;
 
   function record(type, payload, ts) {
     return appendEvent(meeting.id, { ...source, type, payload, ts }, root);
@@ -31,7 +32,15 @@ export function beginRoundtableTurn({ meeting, member, root, publish, task = nul
         // 2026-11-29 修正（agentC抓出、agentB复现）：只有 whole_message 才覆盖，token/chunk 一律追加。
         // 旧写法 `granularity === 'chunk' ? 追加 : 替换` 会把 Claude 的 token 流覆盖成最后一个字。
         text = payload.granularity === 'whole_message' ? payload.text : text + payload.text;
-        writeDraft(meeting.id, member, { turnId, text }, root);
+        try {
+          writeDraft(meeting.id, member, { turnId, text }, root);
+        } catch (error) {
+          // 草稿只是恢复快照，下一个 delta 会再保存当前的完整文本。
+          if (!warnedDraftWrite) {
+            warnedDraftWrite = true;
+            console.warn('[roundtable] 草稿快照写入失败', { turnId, code: error?.code });
+          }
+        }
       } else {
         record(type, task && type === 'note' ? { ...payload, task } : payload, ts);
         if (type === 'session') meeting.sessions[member] = payload.sessionId;
