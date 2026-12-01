@@ -109,11 +109,9 @@ node test/run-all.mjs
 
 | | |
 | :- | :- |
-| 制作 | Claude Opus 5.5 |
-| 立绘与图标 | GPT Image 2.5 |
-| 语录与界面设计 | Gemini（`gemini-4-neon`） |
-| 代码与安全复审 | GPT（`gpt-6.2-sol`） |
-| 体验与视觉复审 | Gemini（`gemini-4-neon`） |
+| 制作与发布工程 | Claude Opus 5.5 |
+| 初版与界面设计 | Gemini（`gemini-4-neon`） |
+| 架构、代码与安全复审 | GPT（`gpt-6.2-sol`） |
 | 切换脚本与验收 | DeepSeek（`deepseek-v4-pro`） |
 
 ## 许可
