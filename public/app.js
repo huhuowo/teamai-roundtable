@@ -84,13 +84,13 @@ function updateJumpLatestBtn() {
   btn.classList.add('show');
 }
 
-function scrollIfPinned(wasPinned) {
+function scrollIfPinned(wasPinned, isNewMessage = true) {
   const chat = $('chat');
   if (!chat) return;
   if (wasPinned) {
     chat.scrollTop = chat.scrollHeight;
     unreadWhileScrolled = 0;
-  } else {
+  } else if (isNewMessage) {
     unreadWhileScrolled += 1;
   }
   updateJumpLatestBtn();
@@ -127,13 +127,14 @@ function appendMessage(msg) {
   const chat = $('chat');
   if (!chat) return;
   const pinned = isNearBottom(chat);
-  // 若该成员有流式草稿气泡，收到正式发言后移除草稿气泡
-  if (draftNodes.has(msg.speaker)) {
-    draftNodes.get(msg.speaker).node.remove();
+  const draft = draftNodes.get(msg.speaker);
+  const replacesDraft = Boolean(draft && draft.turnId === msg.turnId);
+  if (draft) {
+    draft.node.remove();
     draftNodes.delete(msg.speaker);
   }
   chat.appendChild(buildMessageNode(msg));
-  scrollIfPinned(pinned);
+  scrollIfPinned(pinned, !replacesDraft);
 }
 
 function appendNotice(text, isConflict = false) {
@@ -149,7 +150,8 @@ function upsertDraft(member, turnId, chunkText, granularity) {
   if (!chat) return;
   const pinned = isNearBottom(chat);
   let entry = draftNodes.get(member);
-  if (!entry || (turnId && entry.turnId !== turnId)) {
+  const isNewDraft = !entry || Boolean(turnId && entry.turnId !== turnId);
+  if (isNewDraft) {
     if (entry) entry.node.remove();
     const mem = state?.members?.[member];
     const row = el('div', 'msg ai draft');
@@ -168,7 +170,7 @@ function upsertDraft(member, turnId, chunkText, granularity) {
   }
   entry.text = granularity === 'whole_message' ? chunkText : entry.text + chunkText;
   entry.bodyEl.innerHTML = renderMarkdown(entry.text, { meetingId: state?.meeting?.id });
-  scrollIfPinned(pinned);
+  scrollIfPinned(pinned, isNewDraft);
 }
 
 function renderSidebarActivity() {
@@ -506,6 +508,7 @@ function applyFullState(nextState) {
   const chat = $('chat');
   chat.innerHTML = '';
   draftNodes.clear();
+  unreadWhileScrolled = 0;
   // 系统提醒（如疑似卡住）按时间插进群聊；它们不在 messages 里，不会进成员提示词
   const notices = [...(state.meeting?.notices || [])].sort((a, b) => a.ts.localeCompare(b.ts));
   let ni = 0;
@@ -520,6 +523,7 @@ function applyFullState(nextState) {
     if (d.text) upsertDraft(d.member, d.turnId, d.text, 'whole_message');
   }
   chat.scrollTop = chat.scrollHeight;
+  updateJumpLatestBtn();
   renderRecoveryBanner(recInfo, []);
   showEnded(state.meeting?.ended || null);
 }
