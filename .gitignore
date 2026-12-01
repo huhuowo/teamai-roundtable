@@ -1,0 +1,30 @@
+# 本机配置（含路径与成员名单），只提交 .example
+roundtable.config.json
+
+# 会议数据：事件日志、纪要、草稿、材料、快照、暂存、基线
+.meetings/
+data/
+minutes/
+**/context-snapshots/
+**/staging/
+**/baselines/
+
+# 运行产物
+node_modules/
+*.log
+*.bak
+*.bak-*
+_backup*/
+_archive/
+*.tmp
+
+# 成员头像不随代码发布（用户 2026-12-01 定）；缺图时前端回退为文字徽标
+public/avatars/
+
+# 验收样本
+heartbeat-smoke-fixture.txt
+
+# 维护者本机规则（含真实成员名），不公开
+*.local.txt
+*.local.json
+_baselines/

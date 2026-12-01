@@ -1,0 +1,26 @@
+{
+  "$comment": "复制为 roundtable.config.json 再按本机填写。路径可写绝对路径、相对本文件的路径或 ~ 开头。runner 只能是 codex / dsh / agy / claude。",
+  "sharedDir": null,
+  "minutesDir": "./data/minutes",
+  "stickerDir": null,
+  "members": [
+    {
+      "id": "agentA", "runner": "claude", "role": "Claude Code", "badge": "A",
+      "workspace": "~/agents/agentA"
+    },
+    {
+      "id": "agentB", "runner": "codex", "role": "Codex CLI", "badge": "B",
+      "workspace": "~/agents/agentB"
+    },
+    {
+      "id": "agentC", "runner": "agy", "role": "Antigravity CLI", "badge": "C",
+      "workspace": "~/agents/agentC",
+      "bin": "~/tools/antigravity/agy.exe"
+    },
+    {
+      "id": "agentD", "runner": "dsh", "role": "DeepSeek DSH", "badge": "D",
+      "workspace": "~/agents/agentD",
+      "bin": "~/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    }
+  ]
+}

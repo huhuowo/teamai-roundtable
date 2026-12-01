@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="/favicon.ico" />
+  <title>AI 圆桌自由讨论沙龙 v3</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-row">
+        <h1>AI 圆桌沙龙</h1>
+        <span class="ver-pill">v3</span>
+      </div>
+      <p class="brand-sub">清新排版 · 实时落盘 · 流式草稿 · 安全白名单图</p>
+    </div>
+
+    <section class="panel">
+      <label class="section-title" for="topicInput">本场议题（留空自动按 2026weekN 编号）</label>
+      <input id="topicInput" type="text" placeholder="留空则自动编号，如 2026week1-第3次..." />
+    </section>
+
+    <section class="panel">
+      <div class="section-title" id="memberSectionTitle">参会成员（拖拽调顺位 · 可切模型）</div>
+      <div id="memberList" class="member-list"></div>
+    </section>
+
+    <section class="panel">
+      <details id="materialsDetails" class="fold-box">
+        <summary class="section-title">
+          本场材料包（图片 / 文档）
+          <span id="materialsBadge" class="mini-badge">0</span>
+        </summary>
+        <div class="fold-body">
+          <div style="margin-bottom:6px;">
+            <input id="materialTaskIdInput" type="text" placeholder="挂接任务卡号（可选，留空为未挂卡）" style="width:100%;font-size:12px;padding:4px 6px;" />
+          </div>
+          <div class="btn-row" style="margin-bottom:6px;">
+            <button id="uploadMaterialBtn" class="btn flex-1" type="button">+ 上传图片 / 文档</button>
+            <input id="materialFileInput" type="file" hidden accept=".png,.jpg,.jpeg,.webp,.gif,.md,.txt,.json,.js,.mjs,.ts,.css,.csv,.log,.yaml,.yml" />
+          </div>
+          <div id="materialsList" class="muted">暂无材料，可上传图片/文档或直接在输入框粘贴图片</div>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel">
+      <details id="quotaDetails" class="fold-box">
+        <summary class="section-title">
+          额度与本场已记录用量
+          <button id="refreshQuotaBtn" class="btn" type="button" style="padding:1px 6px;font-size:11px;margin-left:6px;">刷新</button>
+        </summary>
+        <div id="quotaList" class="fold-body muted">加载中…</div>
+      </details>
+    </section>
+
+    <section class="panel">
+      <details id="activityDetails" class="fold-box">
+        <summary class="section-title">
+          文件读写活动（默认折叠 · 30 分钟窗口）
+          <span id="activityBadge" class="mini-badge">0</span>
+        </summary>
+        <div id="activityList" class="fold-body muted">暂无文件活动</div>
+      </details>
+    </section>
+
+    <details class="fold-box" open><summary>回合进度</summary><div id="progressList" class="fold-body muted">暂无回合进度</div></details>
+    <details id="summaryBox" class="fold-box"><summary id="summaryTitle">阶段摘要（0）</summary><div id="summaryList" class="fold-body muted">暂无摘要</div></details>
+    <details id="taskPanel" open><summary>本场任务</summary><div id="taskCards"></div></details>
+    <div class="aside-footer">
+      <div class="btn-row">
+        <button id="newBtn" class="btn flex-1">新建会议</button>
+        <button id="saveBtn" class="btn flex-1">导出纪要</button>
+      </div>
+      <button id="endBtn" class="btn">结束会议（保留服务）</button>
+      <button id="shutdownBtn" class="btn danger">退出服务</button>
+    </div>
+  </aside>
+
+  <main class="stage">
+    <header class="topbar">
+      <div class="header-left">
+        <div class="header-topic" id="headerTopic">加载中…</div>
+        <span class="meeting-id-tag" id="meetingIdTag"></span>
+      </div>
+      <div class="status-bar">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">连接中…</span>
+      </div>
+    </header>
+
+    <div id="recoveryBanner" class="recovery-banner hidden"></div>
+
+    <div id="chat" class="chat-stream"></div>
+    <button id="jumpLatestBtn" class="jump-latest" type="button">↓ 回到最新</button>
+
+    <footer class="composer">
+      <div class="composer-top">
+        <div class="btn-row wrap">
+          <button id="parallelBtn" class="btn" title="全员同步独立作答">并发齐答</button>
+          <label class="composer-label" for="stepsSelect">顺序接力</label>
+          <select id="stepsSelect" class="select">
+            <option value="4">1轮 / 4步</option>
+            <option value="8" selected>2轮 / 8步</option>
+            <option value="12">3轮 / 12步</option>
+            <option value="16">4轮 / 16步</option>
+            <option value="20">5轮 / 20步</option>
+            <option value="until">讨论至收敛（上限 100 步）</option>
+            <option value="custom">自定义…</option>
+          </select>
+          <input id="customStepsInput" class="input-sm hidden" type="number" min="1" max="100" value="9" />
+          <button id="autoBtn" class="btn primary">开始自由讨论</button>
+          <button id="stopBtn" class="btn danger" disabled>暂停 / 中断</button>
+        </div>
+      </div>
+      <div class="composer-row">
+        <button id="composerUploadBtn" class="btn" type="button" title="上传图片或文档到本场材料包（不自动唤醒席位）">📎</button>
+        <textarea id="msgInput" rows="2" placeholder="输入观点或随时插话（Enter 发送，Shift+Enter 换行；支持 Markdown、粘贴图片与白名单表情包）..."></textarea>
+        <button id="sendBtn" class="btn primary send-btn">发送 / 插话</button>
+      </div>
+    </footer>
+  </main>
+
+  <div id="endedOverlay" class="ended-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="endedTitle">
+    <div class="ended-card">
+      <div class="ended-kicker">ROUNDTABLE · v3.1</div>
+      <h2 id="endedTitle">会议已结束</h2>
+      <p id="endedMeta" class="muted"></p>
+      <div class="btn-row wrap">
+        <button id="endedViewBtn" class="btn primary" type="button">查看纪要</button>
+        <button id="endedNewBtn" class="btn" type="button">开新会</button>
+        <button id="endedShutdownBtn" class="btn danger" type="button">退出服务</button>
+      </div>
+      <pre id="endedMinutes" class="ended-minutes hidden"></pre>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

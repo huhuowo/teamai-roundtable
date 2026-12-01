@@ -1,0 +1,1401 @@
+#!/usr/bin/env node
+/**
+ * server.mjs
+ * 本地可视化 AI 圆桌自由讨论沙龙服务 v2（零依赖 Node.js HTTP + SSE）。
+ * 仅绑定 127.0.0.1，支持：
+ * - 并发齐答（全员同步独立作答，互不偷看本轮回答）
+ * - 顺序自由接力、@点名优先、[PASS]跳过、手动单步点名
+ * - 独立会议会话续聊 + 增量补发长度上限保护
+ * - 按成员可切换模型与思考强度、一键导出 Markdown 纪要
+ * - 静默无黑框启动 + 关闭全部浏览器标签页自动散会（5 秒刷新宽限期）
+ */
+
+import http from 'node:http';
+import { TaskReservations } from './task-reservations.mjs';
+import { prepareStaging, diffStaging, commitStaging } from './card-staging.mjs';
+import { inboxView, planDeliveries, projectInbox } from './task-inbox.mjs';
+import { applyTaskEvent, prepareTaskDelivery, taskDeliveryStatus, taskReviewFromResult, taskSubmissionFromResult, contextSnapshotDir } from './meeting-tasks.mjs';
+import { saveContextSnapshot } from './context-snapshot.mjs';
+import { projectRoundtableGraph } from './roundtable-graph.mjs';
+import { projectProgress } from './progress-heartbeat.mjs';
+import { projectSummaries, stuckAlerts } from './progress-summary.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { reserveMeetingNumber } from './meeting-week.mjs';
+import { getRoundtableAsset } from './roundtable-images.mjs';
+import { saveMaterial, listMaterials } from './materials.mjs';
+import { getQuotaSnapshot } from './quota.mjs';
+import { beginRoundtableTurn } from './turn-lifecycle.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendEvent, readEvents, recoveryPlan } from './eventlog.mjs';
+import { meetingMetadata, getRecoverableMeeting, restoreMeeting } from './meeting-recovery.mjs';
+import { MEMBERS, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn } from './runners.mjs';
+import { CONFIG } from './config.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const execFileAsync = promisify(execFile);
+const BASELINE_TOOL = CONFIG.baselineTool;
+const PUBLIC_HTML = path.join(__dirname, 'public', 'index.html');
+const ICON_V2 = path.join(__dirname, 'roundtable-v2.ico');
+const ICON_FALLBACK = path.join(__dirname, 'roundtable.ico');
+
+const argv = process.argv.slice(2);
+const noOpen = argv.includes('--no-open');
+const autoExitOnClose = !argv.includes('--no-auto-exit');
+const portIdx = argv.indexOf('--port');
+const requestedPort = portIdx >= 0 && argv[portIdx + 1] ? Number(argv[portIdx + 1]) : 3847;
+const exitGraceIdx = argv.indexOf('--exit-grace-ms');
+const EXIT_GRACE_MS = exitGraceIdx >= 0 && argv[exitGraceIdx + 1] ? Number(argv[exitGraceIdx + 1]) : 5000;
+// agentD 2026-11-29 追加：--data <dir> 让隔离实例用独立数据目录，避免碰到 3847 正在跑的会议
+const dataIdx = argv.indexOf('--data');
+const DATA_DIR = dataIdx >= 0 && argv[dataIdx + 1] ? path.resolve(argv[dataIdx + 1]) : null;
+const MEETING_DATA_ROOT = DATA_DIR || __dirname;
+// 隔离实例（--data）一律写自己的 minutes；正式实例按配置 minutesDir，没配则落在数据根下
+const MINUTES_DIR = DATA_DIR ? path.join(DATA_DIR, 'minutes') : (CONFIG.minutesDir || path.join(MEETING_DATA_ROOT, 'minutes'));
+const STARTUP_GRACE_MS = 30000;
+
+function createEmptyMeeting(topic = '', activeMembers = Object.keys(MEMBERS).filter(id => MEMBERS[id].enabledByDefault !== false), memberSettings = null) {
+  const defaults = createDefaultMemberSettings();
+  const merged = { ...defaults };
+  if (memberSettings && typeof memberSettings === 'object') {
+    for (const [k, v] of Object.entries(memberSettings)) {
+      if (merged[k] && v && typeof v === 'object') {
+        merged[k] = {
+          model: v.model || merged[k].model,
+          effort: v.effort || merged[k].effort,
+        };
+      }
+    }
+  }
+  const allIds = Object.keys(MEMBERS);
+  const createdAt = new Date();
+  const week = null;
+  const automaticTopic = '';
+  return {
+    id: randomUUID(),
+    createdAt: createdAt.toISOString(),
+    week,
+    automaticTopic,
+    topic: (typeof topic === 'string' && topic.trim()) || automaticTopic,
+    memberOrder: [...allIds],
+    activeMembers: activeMembers.filter((m) => MEMBERS[m]?.available),
+    memberSettings: merged,
+    tasks: [],
+    messages: [],
+    sessions: {},       // { [member]: sessionId }
+    lastSeenIndex: {},  // { [member]: number }
+    seenOwnIds: {},     // { [member]: Set<string> }
+    lastSpokeTurn: {},  // { [member]: number }
+    pendingUserMsg: null,
+    turnSeq: 0,
+    savedPath: null,
+    ended: null,
+    dirty: false,
+  };
+}
+
+let meeting = createEmptyMeeting();
+
+function persistMeeting() {
+  if (meeting.recovery && !meeting.recovery.chainOk) throw new Error('恢复记录已断链，当前会议只读');
+  if (meeting.persisted) return;
+  const { week, automaticTopic } = reserveMeetingNumber(MINUTES_DIR, new Date(meeting.createdAt));
+  Object.assign(meeting, { week, automaticTopic, topic: meeting.topic || automaticTopic });
+  appendEvent(meeting.id, { type: 'meeting_start', payload: meetingMetadata(meeting) }, MEETING_DATA_ROOT);
+  meeting.persisted = true;
+}
+let busy = false;
+let currentMode = null;       // 'sequential' | 'parallel' | null
+let currentSpeaker = null;    // 单人发言时的名字，或并发时的拼接展示
+let activeSpeakers = [];      // 当前正在思考的成员数组
+let autoRemaining = 0;
+let autoTotal = 0;
+let autoUntilDone = false;
+
+// 按开会时间（本机日期）取 ISO 周目录，如 2026-W48；2027-01-01 → 2026-W53
+export function isoWeekDir(d) {
+  const t = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const dow = (t.getDay() + 6) % 7; // 周一=0
+  t.setDate(t.getDate() - dow + 3); // 移到本周周四
+  const weekYear = t.getFullYear();
+  const jan4 = new Date(weekYear, 0, 4);
+  const week = 1 + Math.round(((t - jan4) / 86400000 - 3 + ((jan4.getDay() + 6) % 7)) / 7);
+  return `${weekYear}-W${String(week).padStart(2, '0')}`;
+}
+const activeAborts = new Set();
+const sseClients = new Set();
+
+const reservations = new TaskReservations();
+const inboxTickets = new Map();
+const activeTaskMembers = new Set();
+
+function taskStatus() {
+  const members = [...activeTaskMembers];
+  return { busy: busy || members.length > 0, currentMode: currentMode || (members.length ? 'task' : null),
+    currentSpeaker: currentSpeaker || members.join('、') || null, activeSpeakers: [...activeSpeakers, ...members] };
+}
+
+function isTaskQueued(card) {
+  return [...inboxTickets.values()].some(ticket => ticket.card === card);
+}
+
+function enqueueTask(delivery, card, msgId) {
+  if (isTaskQueued(card)) return;
+  const { id } = meeting;
+  appendEvent(id, { type: 'inbox_enqueue', payload: {
+    msgId, from: '用户', to: delivery.recipient, taskId: card.id, dispatchId: delivery.dispatchId,
+  } }, MEETING_DATA_ROOT);
+  inboxTickets.set(msgId, { delivery, card, meetingId: id });
+  pumpTaskInbox();
+}
+
+function pumpTaskInbox() {
+  if (busy || autoRemaining > 0 || shuttingDown || !inboxTickets.size) return;
+  const { id } = meeting;
+  const events = readEvents(id, MEETING_DATA_ROOT);
+  const idle = new Set(meeting.activeMembers.filter(member => !activeTaskMembers.has(member)));
+  for (const event of planDeliveries(events, { idle })) {
+    const msgId = event.payload.msgId;
+    const ticket = inboxTickets.get(msgId);
+    if (!ticket || ticket.meetingId !== id) continue;
+    const { card, delivery } = ticket;
+    let claim;
+    try {
+      if (!meeting.tasks.includes(card) || !idle.has(delivery.recipient)) throw new Error('任务或成员已变化');
+      claim = reservations.reserve(delivery);
+      if (claim.conflict) throw new Error('声明的写入文件或任务卡已经被占用');
+    } catch (error) {
+      appendEvent(id, { type: 'inbox_fail', payload: { msgId, reason: error.message } }, MEETING_DATA_ROOT);
+      inboxTickets.delete(msgId);
+      broadcast('error', { speaker: delivery.recipient, message: error.message });
+      queueMicrotask(pumpTaskInbox);
+      continue;
+    }
+    try {
+      appendEvent(id, event, MEETING_DATA_ROOT);
+    } catch (error) {
+      claim.release();
+      throw error;
+    }
+    inboxTickets.delete(msgId);
+    executeTaskDelivery(delivery, card, msgId, claim.release).catch(error =>
+      broadcast('error', { speaker: delivery.recipient, turnId: msgId, message: error.message }));
+  }
+}
+
+
+let hadClientConnected = false;
+let exitTimer = null;
+let shuttingDown = false;
+
+function abortAllActive() {
+  stoppedGeneration += 1;
+  for (const [msgId, ticket] of inboxTickets) {
+    appendEvent(ticket.meetingId, { type: 'inbox_fail', payload: { msgId, reason: '任务队列已暂停' } }, MEETING_DATA_ROOT);
+    inboxTickets.delete(msgId);
+  }
+  for (const turn of activeAborts) turn.cancel('user_or_shutdown');
+}
+
+function broadcast(event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of sseClients) {
+    try { res.write(payload); } catch { sseClients.delete(res); }
+  }
+}
+
+// 疑似卡住推群（agentA 2026-11-30）：有回合在跑时每 30 秒查一次；进程内计时器，不是系统计划任务
+// 提醒可回看：文字随 note 落进事件日志；页面拉状态时以 meeting.notices 返回，前端按时间插进群聊。
+// 不写进 meeting.messages——那里的内容会进成员提示词，系统提醒不该成为发言上下文。
+let noticeCache = { meetingId: null, list: [] };
+function meetingNotices() {
+  if (noticeCache.meetingId !== meeting.id) {
+    const list = meeting.persisted ? readEvents(meeting.id, MEETING_DATA_ROOT)
+      .filter(ev => ev.type === 'note' && ev.payload?.kind === 'stuck_notice' && ev.payload.text)
+      .map(ev => ({ ts: ev.ts, text: ev.payload.text })) : [];
+    noticeCache = { meetingId: meeting.id, list };
+  }
+  return noticeCache.list;
+}
+function checkStuckTurns() {
+  if (!activeAborts.size || !meeting.persisted) return;
+  const activeTurnIds = [...activeAborts].map(turn => turn.turnId);
+  for (const alert of stuckAlerts(readEvents(meeting.id, MEETING_DATA_ROOT), { now: Date.now(), activeTurnIds })) {
+    const text = `${alert.member ?? '有成员'}疑似卡住：已 ${Math.round(alert.quietMs / 1000)} 秒没有新事件（最后在「${alert.step}」）。可以在侧栏看回合进度，必要时暂停。`;
+    const ts = new Date().toISOString();
+    appendEvent(meeting.id, { type: 'note', ts, payload: { kind: 'stuck_notice', turnId: alert.turnId, since: alert.since, text } }, MEETING_DATA_ROOT);
+    meetingNotices().push({ ts, text });
+    broadcast('notice', { text });
+  }
+}
+setInterval(() => { try { checkStuckTurns(); } catch { /* 提醒失败不影响会议 */ } }, 30_000).unref();
+
+function broadcastStatus(extra = {}) {
+  broadcast('status', {
+    ...taskStatus(),
+    autoRemaining,
+    ...extra,
+  });
+}
+
+function getPublicState() {
+  return {
+    meeting: {
+      id: meeting.id,
+      persisted: meeting.persisted,
+      createdAt: meeting.createdAt,
+      topic: meeting.topic,
+      memberOrder: meeting.memberOrder,
+      activeMembers: meeting.activeMembers,
+      memberSettings: meeting.memberSettings,
+      tasks: meeting.tasks,
+      messages: meeting.messages,
+      notices: meetingNotices(),
+      sessions: meeting.sessions,
+      savedPath: meeting.savedPath,
+      ended: meeting.ended ?? null,
+      recovery: meeting.recovery ?? null,
+    },
+    // 可执行文件与凭据文件的位置只给服务端用，不下发浏览器
+    members: Object.fromEntries(Object.entries(MEMBERS).map(([id, { bin, nodeBin, credentialsFile, ...pub }]) => [id, pub])),
+    // 前端链接白名单用：把本机路径映射回 /api/file 等接口（md-renderer.configureRendererPaths）
+    paths: { stickerDir: CONFIG.stickerDir, minutesDir: MINUTES_DIR, codeDir: __dirname },
+    ...taskStatus(),
+    autoRemaining,
+    autoExitOnClose,
+  };
+}
+
+function scheduleAutoExit(reason, delayMs) {
+  if (!autoExitOnClose || shuttingDown) return;
+  if (exitTimer) clearTimeout(exitTimer);
+  exitTimer = setTimeout(() => {
+    if (sseClients.size > 0 || shuttingDown) return;
+    gracefulShutdown(reason);
+  }, delayMs);
+}
+
+function cancelAutoExit() {
+  if (exitTimer) {
+    clearTimeout(exitTimer);
+    exitTimer = null;
+  }
+}
+
+function gracefulShutdown(reason = 'manual') {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  cancelAutoExit();
+  autoRemaining = 0;
+  abortAllActive();
+  if (meeting.messages.length > 0 && meeting.dirty) {
+    try {
+      const saved = saveMinutes();
+      console.log(`[roundtable] 散会前已自动保存未导出纪要: ${saved}`);
+    } catch (e) {
+      console.error('[roundtable] 自动保存纪要失败:', e.message);
+    }
+  }
+  console.log(`[roundtable] 正在散会退出（原因: ${reason}）`);
+  for (const res of sseClients) {
+    try { res.end(); } catch { /* noop */ }
+  }
+  sseClients.clear();
+  try { server.close(); } catch { /* noop */ }
+  setTimeout(() => process.exit(0), 150);
+}
+
+function pickNextByOrder(active) {
+  for (let i = meeting.messages.length - 1; i >= 0; i--) {
+    const sp = meeting.messages[i]?.speaker;
+    const idx = active.indexOf(sp);
+    if (idx >= 0) {
+      return active[(idx + 1) % active.length];
+    }
+  }
+  return active[0];
+}
+
+function pickNextSpeaker(consumePendingUser = true) {
+  const active = meeting.activeMembers;
+  if (active.length === 0) return null;
+  if (active.length === 1) return active[0];
+
+  const lastMsg = meeting.messages[meeting.messages.length - 1];
+  const pendingUser = meeting.pendingUserMsg;
+  if (pendingUser) {
+    if (consumePendingUser) meeting.pendingUserMsg = null;
+    if (pendingUser.text) {
+      for (const m of active) {
+        if (pendingUser.text.includes(`@${m}`) || pendingUser.text.includes(`＠${m}`)) {
+          return m;
+        }
+      }
+    }
+    return pickNextByOrder(active);
+  }
+
+  if (lastMsg && lastMsg.text) {
+    for (const m of active) {
+      if (m === lastMsg.speaker) continue;
+      if (lastMsg.text.includes(`@${m}`) || lastMsg.text.includes(`＠${m}`)) {
+        return m;
+      }
+    }
+  }
+
+  return pickNextByOrder(active);
+}
+
+let stoppedGeneration = 0;
+
+async function executeOneTurn(requestedSpeaker = null) {
+  const generation = stoppedGeneration;
+  let next = { speaker: requestedSpeaker, priorDraft: '', seenThrough: 0 };
+  while (next) {
+    const result = await executeTurnAttempt(next);
+    if (!result?.followUp) return result;
+    if (generation !== stoppedGeneration) return null;
+    next = result.followUp;
+  }
+}
+
+async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough }) {
+  const speaker = requestedSpeaker || pickNextSpeaker();
+  if (!speaker || !MEMBERS[speaker]?.available) {
+    throw new Error('没有可用的参会成员');
+  }
+
+  busy = true;
+  currentMode = 'sequential';
+  currentSpeaker = speaker;
+  activeSpeakers = [speaker];
+  let turn;
+  let snapshotLen = 0;
+  try {
+    persistMeeting();
+    turn = beginRoundtableTurn({ meeting, member: speaker, root: MEETING_DATA_ROOT, publish: (event) => broadcast('turn-event', event) });
+    activeAborts.add(turn);
+    broadcastStatus({ startedAt: Date.now() });
+    const existingSession = meeting.sessions[speaker] || null;
+    const lastSeen = Math.max(meeting.lastSeenIndex[speaker] ?? 0, seenThrough);
+    const cfg = meeting.memberSettings[speaker] || {};
+    const snapshotMessages = meeting.messages.slice();
+    snapshotLen = snapshotMessages.length;
+    let prompt = buildMeetingPrompt({
+      member: speaker,
+      topic: meeting.topic,
+      automaticTopic: meeting.automaticTopic,
+      memberOrder: meeting.memberOrder,
+      activeMembers: meeting.activeMembers,
+      messages: snapshotMessages,
+      isResume: Boolean(existingSession),
+      lastSeenIndex: lastSeen,
+      mode: 'sequential',
+      excludeMessageIds: meeting.seenOwnIds[speaker] || null,
+      stepInfo: autoTotal > 0 && autoRemaining > 0 ? { index: autoTotal - autoRemaining + 1, total: autoTotal, untilDone: autoUntilDone, members: meeting.activeMembers.length } : null,
+    });
+
+    if (priorDraft) {
+      prompt += '\n\n上次被插话打断时已输出的草稿片段（仅供参考）：' + JSON.stringify(priorDraft);
+    }
+    if (meeting.pendingUserMsg && snapshotMessages.includes(meeting.pendingUserMsg)) {
+      meeting.pendingUserMsg = null;
+    }
+
+    const result = await runMemberTurn({
+      member: speaker,
+      prompt,
+      sessionId: existingSession,
+      model: cfg.model,
+      effort: cfg.effort,
+      signal: turn.signal,
+      turnId: turn.turnId,
+      onEvent: turn.capture,
+    });
+
+    if (result.sessionId) {
+      meeting.sessions[speaker] = result.sessionId;
+    }
+
+    const trimmed = (result.text || '').trim();
+    const isPass = /^`?\[PASS\]`?$/i.test(trimmed) || /^\[PASS\]/i.test(trimmed);
+
+    meeting.turnSeq += 1;
+    meeting.lastSpokeTurn[speaker] = meeting.turnSeq;
+
+    const msg = {
+      id: `m-${Date.now()}-${meeting.turnSeq}`,
+      speaker,
+      text: isPass ? '（暂不补充，把麦交给下一位）' : trimmed,
+      isPass,
+      mode: 'sequential',
+      ts: new Date().toISOString(),
+      elapsedMs: result.elapsedMs,
+      resumed: result.resumed,
+      sessionId: result.sessionId || null,
+      model: result.model,
+      modelSelected: result.modelSelected ?? result.model,
+      modelReported: result.modelReported ?? null,
+      effort: result.effort,
+      usage: result.usage || null,
+    };
+    if (!turn.settle('final', { message: msg, lastSeenIndex: meeting.messages.length === snapshotLen ? snapshotLen + 1 : snapshotLen })) return null;
+    meeting.messages.push(msg);
+    if (!meeting.seenOwnIds[speaker]) meeting.seenOwnIds[speaker] = new Set();
+    meeting.seenOwnIds[speaker].add(msg.id);
+    // 若思考期间有用户插话写入，保留 snapshotLen 防止本位成员下一轮漏读插话；自己这条靠 seenOwnIds 过滤不重读
+    meeting.lastSeenIndex[speaker] = meeting.messages.length === snapshotLen + 1
+      ? meeting.messages.length
+      : snapshotLen;
+    meeting.dirty = true;
+
+    broadcast('message', msg);
+    if (turn.queuedInterjection) return { followUp: { speaker, priorDraft: '', seenThrough: snapshotLen } };
+    return msg;
+  } catch (error) {
+    if (turn?.signal.reason === 'user_interjection') {
+      if (error.code === 'INTERRUPT_EXIT_UNCONFIRMED') throw error;
+      return {
+        followUp: {
+          speaker,
+          priorDraft: turn.interruptedDraft,
+          seenThrough: meeting.sessions[speaker] ? snapshotLen : 0,
+        },
+      };
+    }
+    if (turn?.signal.aborted) return null;
+    turn?.settle('error');
+    throw error;
+  } finally {
+    activeAborts.delete(turn);
+    busy = false;
+    currentMode = null;
+    currentSpeaker = null;
+    activeSpeakers = [];
+    broadcastStatus();
+    queueMicrotask(pumpTaskInbox);
+  }
+}
+
+// 上下文工作区：首次派发时冻结卡上选中的文件（agentA 2026-11-30）
+// 顺序：先落快照内容，再把引用写进任务卡（meeting_config 事件）；中途挂掉只会留孤儿快照，不会有「有引用没内容」。
+async function freezeTaskContext(task) {
+  if (!task.contextFiles?.length || task.context || task.status === 'review') return task;
+  const freezingMeeting = meeting;
+  const root = MEMBERS[task.assignment.executor]?.workspace;
+  if (!root) throw new Error('缺少执行人工作区，无法读取上下文文件');
+  const realRoot = fs.realpathSync(root);
+  const files = task.contextFiles.map(relativePath => {
+    const abs = path.join(realRoot, ...relativePath.split('/'));
+    let real;
+    try { real = fs.realpathSync(abs); } catch { throw new Error('上下文文件不存在：' + relativePath); }
+    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) throw new Error('上下文文件经联接越出工作区：' + relativePath);
+    if (!fs.lstatSync(real).isFile()) throw new Error('上下文只接受普通文件：' + relativePath);
+    return { relativePath, bytes: fs.readFileSync(real) };
+  });
+  const ref = await saveContextSnapshot(contextSnapshotDir(path.join(MEETING_DATA_ROOT, '.meetings'), freezingMeeting.id), files);
+  if (meeting !== freezingMeeting || !meeting.tasks.includes(task)) throw new Error('任务或会议已变化，请刷新');
+  const next = { ...task, context: { ...ref, frozenAt: new Date().toISOString() } };
+  const tasks = meeting.tasks.map(item => item === task ? next : item);
+  appendEvent(meeting.id, { type: 'meeting_config', payload: { ...meetingMetadata(meeting), tasks } }, MEETING_DATA_ROOT);
+  meeting.tasks = tasks;
+  meeting.dirty = true;
+  broadcast('config', getPublicState());
+  return next;
+}
+
+function stagingManifestHash(dir) {
+  return createHash('sha256').update(fs.readFileSync(path.join(dir, 'manifest.json'))).digest('hex');
+}
+
+async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
+  const { recipient: member, taskId, role, revision, dispatchId } = delivery;
+  const task = { taskId, role, revision, dispatchId, inboxId: turnId };
+  const generation = stoppedGeneration;
+  const { model, effort } = meeting.memberSettings[member] || {};
+  const meetingId = meeting.id;
+  let nextReview;
+  let staging;
+  let turn;
+  activeTaskMembers.add(member);
+  try {
+    broadcastStatus();
+    if (role === 'executor' && delivery.writablePaths.length) {
+      const baselineDir = path.join(MEETING_DATA_ROOT, '.meetings', meeting.id, 'baselines');
+      try {
+        if (!delivery.workspaceRoot) throw new Error('缺少执行人工作区');
+        await execFileAsync(process.execPath, [
+          BASELINE_TOOL, 'snap',
+          '--card', taskId, '--turn', turnId, '--workspace-root', delivery.workspaceRoot,
+          '--out', baselineDir, '--paths', delivery.writablePaths.join(','),
+        ], { windowsHide: true, timeout: 30000 });
+      } catch (error) {
+        appendEvent(meeting.id, {
+          type: 'note', member, turnId,
+          payload: { kind: 'task_baseline_failed', task, exitCode: error.code ?? null },
+        }, MEETING_DATA_ROOT);
+        throw new Error('采集启动前文件基线失败，未启动执行人。' + (error.stderr?.trim() || error.message));
+      }
+      task.baseline = path.posix.join('baselines', `${taskId}__${turnId}.json`);
+    }
+    if (generation !== stoppedGeneration) return;
+    if (!meeting.tasks.includes(taskRecord)) throw new Error('任务已修改，请重新派发');
+    const stagingRoot = path.join(MEETING_DATA_ROOT, '.meetings', meetingId, 'staging');
+    if (role === 'executor' && taskRecord.stageWrites && delivery.writablePaths.length) {
+      staging = prepareStaging({ cardId: turnId, root: delivery.workspaceRoot,
+        writablePaths: delivery.writablePaths, stagingRoot });
+      staging.manifestHash = stagingManifestHash(staging.dir);
+    }
+    turn = beginRoundtableTurn({ meeting, member, root: MEETING_DATA_ROOT, task, turnId, publish: event => broadcast('turn-event', event) });
+    activeAborts.add(turn);
+    appendEvent(meetingId, { type: 'inbox_ack', payload: { msgId: turnId, turnId } }, MEETING_DATA_ROOT);
+    broadcastStatus({ startedAt: Date.now() });
+    const instruction = role === 'executor'
+      ? '执行指定任务。仅可修改 workspaceRoot 下 writablePaths 列出的文件。列表为空时只读。完成后请仅回复 JSON 对象 {"status":"submitted","evidence":"实际完成的操作、测试结果和可核对的证据"}。没完成就回复 {"status":"incomplete","evidence":"当前进度和阻塞"}。不要使用 Markdown 围栏。'
+      : '只读检查证据，按验收条件给出通过或退回判断。完成后请仅回复 JSON 对象 {"decision":"accept","reason":"核对通过的依据"} 或 {"decision":"return","reason":"退回原因与需补充项"}。不要使用 Markdown 围栏。';
+    const modelDelivery = staging ? { ...delivery, workspaceRoot: staging.filesDir } : delivery;
+    if (role === 'reviewer' && taskRecord.staging) {
+      modelDelivery.staging = { filesDir: path.join(stagingRoot, taskRecord.staging.id, 'files'),
+        changes: taskRecord.staging.changes };
+    }
+    const prompt = ['你收到了一张圆桌任务卡。' + instruction, JSON.stringify(modelDelivery, null, 2)].join('\n\n');
+    const result = await runMemberTurn({
+      member, prompt, sessionId: null, model, effort, workingDirectory: staging?.filesDir,
+      signal: turn.signal, turnId: turn.turnId, onEvent: turn.capture,
+    });
+    const currentTask = meeting.tasks.find(card => card.id === taskId);
+    const submission = role === 'executor' ? taskSubmissionFromResult(currentTask, delivery, result.text) : null;
+    if (submission && staging && !turn.signal.aborted) {
+      if (stagingManifestHash(staging.dir) !== staging.manifestHash) throw new Error('暂存清单已改变');
+      submission.staging = { id: turnId, manifestHash: staging.manifestHash, changes: diffStaging(staging.dir).filter(change => change.kind !== 'unchanged') };
+    }
+    const reviewDecision = role === 'reviewer' ? taskReviewFromResult(currentTask, delivery, result.text) : null;
+    const taskTransition = submission || reviewDecision;
+    const nextTask = taskTransition ? applyTaskEvent(currentTask, taskTransition, meeting.activeMembers) : null;
+    const extraPayload = {
+      ...(submission ? { submission } : {}),
+      ...(reviewDecision ? { reviewDecision } : {}),
+      ...(!taskTransition ? { structuredParseFailed: true } : {}),
+    };
+    if (turn.settle('final', { task, text: result.text, usage: result.usage ?? null, ...extraPayload }) && nextTask) {
+      meeting.tasks = meeting.tasks.map(card => card === currentTask ? nextTask : card);
+      meeting.dirty = true;
+      if (submission && nextTask.autoReview) nextReview = nextTask;
+      broadcast('config', getPublicState());
+    }
+  } catch (error) {
+    if (!turn?.signal.aborted) {
+      turn?.settle('error', { task, message: error.message, startFailed: error.processStartFailed === true });
+      throw error;
+    }
+  } finally {
+    activeAborts.delete(turn);
+    activeTaskMembers.delete(member);
+    release();
+    if (!turn) appendEvent(meetingId, { type: 'inbox_fail', payload: { msgId: turnId, reason: '回合未启动' } }, MEETING_DATA_ROOT);
+    broadcastStatus();
+    if (generation === stoppedGeneration) queueMicrotask(pumpTaskInbox);
+  }
+  if (nextReview) {
+    try {
+      await dispatchAutomaticReview(meetingId, nextReview, generation);
+    } catch (error) {
+      broadcast('error', { speaker: nextReview.assignment.reviewer, message: error.message });
+    }
+  }
+}
+
+async function dispatchAutomaticReview(meetingId, card, generation) {
+  const ready = () => !busy && meeting.id === meetingId && generation === stoppedGeneration &&
+    meeting.tasks.includes(card) && (!meeting.recovery || meeting.recovery.chainOk) &&
+    meeting.activeMembers.includes(card.assignment.reviewer) && MEMBERS[card.assignment.reviewer]?.available;
+  if (!ready()) return;
+  const delivery = await prepareTaskDelivery(card, {
+    meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId,
+  });
+  if (!ready() || delivery?.role !== 'reviewer') return;
+  const { state } = taskDeliveryStatus(readEvents(meetingId, MEETING_DATA_ROOT), delivery);
+  if (state === 'undispatched') enqueueTask(delivery, card, randomUUID());
+}
+
+async function executeParallelRound(requestedMembers = null) {
+  const targets = (Array.isArray(requestedMembers) && requestedMembers.length > 0
+    ? requestedMembers
+    : meeting.activeMembers
+  ).filter((m) => MEMBERS[m]?.available);
+
+  if (targets.length === 0) {
+    throw new Error('没有可用的参会成员');
+  }
+
+  busy = true;
+  currentMode = 'parallel';
+  activeSpeakers = [...targets];
+  currentSpeaker = targets.join('、');
+  const snapshotMessages = meeting.messages.slice();
+  const snapshotLen = snapshotMessages.length;
+  const startedAt = Date.now();
+  broadcastStatus({ startedAt });
+  broadcast('notice', { text: `已发起并发齐答（${targets.join('、')} 同步独立作答，互不偷看本轮回答）` });
+
+  const tasks = targets.map(async (speaker) => {
+    let turn;
+    try {
+      persistMeeting();
+      turn = beginRoundtableTurn({ meeting, member: speaker, root: MEETING_DATA_ROOT, publish: (event) => broadcast('turn-event', event) });
+      activeAborts.add(turn);
+      const existingSession = meeting.sessions[speaker] || null;
+      const lastSeen = meeting.lastSeenIndex[speaker] ?? 0;
+      const cfg = meeting.memberSettings[speaker] || {};
+      const prompt = buildMeetingPrompt({
+        member: speaker,
+        topic: meeting.topic,
+        automaticTopic: meeting.automaticTopic,
+        activeMembers: meeting.activeMembers,
+        messages: snapshotMessages,
+        isResume: Boolean(existingSession),
+        lastSeenIndex: lastSeen,
+        mode: 'parallel',
+        excludeMessageIds: meeting.seenOwnIds[speaker] || null,
+      });
+
+      const result = await runMemberTurn({
+        member: speaker,
+        prompt,
+        sessionId: existingSession,
+        model: cfg.model,
+        effort: cfg.effort,
+        signal: turn.signal,
+        turnId: turn.turnId,
+        onEvent: turn.capture,
+      });
+
+      if (result.sessionId) {
+        meeting.sessions[speaker] = result.sessionId;
+      }
+
+      const trimmed = (result.text || '').trim();
+      const isPass = /^`?\[PASS\]`?$/i.test(trimmed) || /^\[PASS\]/i.test(trimmed);
+
+      meeting.turnSeq += 1;
+      meeting.lastSpokeTurn[speaker] = meeting.turnSeq;
+
+      const msg = {
+        id: `m-${Date.now()}-${meeting.turnSeq}-${speaker}`,
+        speaker,
+        text: isPass ? '（暂不补充）' : trimmed,
+        isPass,
+        mode: 'parallel',
+        ts: new Date().toISOString(),
+        elapsedMs: result.elapsedMs,
+        resumed: result.resumed,
+        sessionId: result.sessionId || null,
+        model: result.model,
+        modelSelected: result.modelSelected ?? result.model,
+        modelReported: result.modelReported ?? null,
+        effort: result.effort,
+        usage: result.usage || null,
+      };
+      if (!turn.settle('final', { message: msg, lastSeenIndex: snapshotLen })) return null;
+      meeting.messages.push(msg);
+      if (!meeting.seenOwnIds[speaker]) meeting.seenOwnIds[speaker] = new Set();
+      meeting.seenOwnIds[speaker].add(msg.id);
+      // 仅把并发开始前的快照标记为已读，这样下一轮每个人都还能看到同伴在本轮的并发回答（自己这条靠 seenOwnIds 过滤不重读）
+      meeting.lastSeenIndex[speaker] = snapshotLen;
+      meeting.dirty = true;
+
+      broadcast('message', msg);
+      return msg;
+    } catch (err) {
+      if (!turn?.signal.aborted) {
+        turn?.settle('error');
+        broadcast('error', { speaker, message: err.message });
+      }
+      return null;
+    } finally {
+      activeAborts.delete(turn);
+      activeSpeakers = activeSpeakers.filter((s) => s !== speaker);
+      currentSpeaker = activeSpeakers.length > 0 ? activeSpeakers.join('、') : null;
+      broadcastStatus();
+    }
+  });
+
+  try {
+    await Promise.allSettled(tasks);
+  } finally {
+    busy = false;
+    currentMode = null;
+    currentSpeaker = null;
+    activeSpeakers = [];
+    broadcastStatus();
+    queueMicrotask(pumpTaskInbox);
+  }
+}
+
+async function runAutoDiscussion(steps, untilDone = false) {
+  autoUntilDone = Boolean(untilDone);
+  autoRemaining = autoUntilDone ? 100 : Math.max(1, Math.min(100, Number(steps) || 8));
+  autoTotal = autoRemaining;
+  let consecutivePasses = 0;
+  let used = 0;
+  let reason = 'steps';
+  broadcastStatus();
+
+  while (autoRemaining > 0) {
+    const speaker = pickNextSpeaker();
+    if (!speaker) break;
+    try {
+      const msg = await executeOneTurn(speaker);
+      used += 1;
+      if (autoRemaining === 0) { reason = 'stopped'; break; } // 用户中途暂停
+      autoRemaining -= 1;
+      if (msg.isPass) {
+        consecutivePasses += 1;
+        if (consecutivePasses >= meeting.activeMembers.length) {
+          autoRemaining = 0;
+          reason = 'allPass';
+          broadcast('notice', { text: '全员均选择暂不补充，自由讨论自动暂停，等待你的指示。' });
+          break;
+        }
+      } else {
+        consecutivePasses = 0;
+      }
+      broadcastStatus();
+    } catch (err) {
+      autoRemaining = 0;
+      reason = 'error';
+      broadcast('error', { speaker, message: err.message });
+      broadcastStatus();
+      break;
+    }
+  }
+  if (!pickNextSpeaker() && reason === 'steps' && autoRemaining > 0) reason = 'noSpeaker';
+  autoRemaining = 0;
+  autoUntilDone = false;
+  broadcastStatus();
+  // 讨论结束提示：前端据此弹系统通知 + 提示音 + 标题闪烁
+  broadcast('ended', { reason, used, total: autoTotal });
+  pumpTaskInbox();
+}
+
+function formatUsage(u) {
+  if (!u || u.source === 'missing') return ' · 用量：未提供';
+  const n = (v) => (typeof v === 'number' ? v : '—');
+  const cost = typeof u.costUsd === 'number' ? `，$${u.costUsd.toFixed(4)}（估）` : '';
+  return ` · 用量：入 ${n(u.inputTokens)}／出 ${n(u.outputTokens)}／缓存读 ${n(u.cacheReadTokens)}${cost}`;
+}
+
+function saveMinutes() {
+  const now = new Date();
+  persistMeeting();
+  const weekDir = path.join(MINUTES_DIR, meeting.week);
+  fs.mkdirSync(weekDir, { recursive: true });
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const safeTopic = meeting.topic.replace(/[\\/:*?"<>|\s]+/g, '-').slice(0, 32) || '圆桌讨论';
+  // 同一场会只落一份文件：先认内存里的已存路径，再认磁盘上带本场会议 ID 的纪要，最后才新建。
+  const weekRoot = `${path.resolve(weekDir)}${path.sep}`;
+  const idLine = `- 会议 ID：\`${meeting.id}\``;
+  const findSaved = () => {
+    if (typeof meeting.savedPath === 'string' && path.resolve(meeting.savedPath).startsWith(weekRoot)) return meeting.savedPath;
+    try {
+      for (const name of fs.readdirSync(weekDir)) {
+        if (!name.endsWith('.md')) continue;
+        const candidate = path.join(weekDir, name);
+        if (fs.readFileSync(candidate, 'utf8').slice(0, 2048).includes(idLine)) return candidate;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+  const filePath = findSaved() || path.join(weekDir, `${stamp}-${safeTopic}.md`);
+
+  const lines = [
+    `# 圆桌会议纪要：${meeting.topic}`,
+    '',
+    `- 记录时间：${now.toISOString()}`,
+    `- 会议 ID：\`${meeting.id}\``,
+    `- 参会成员：用户、${meeting.activeMembers.join('、')}`,
+    `- 发言条数：${meeting.messages.length}`,
+    '- 模型配置与本场独立会话 ID：',
+    ...meeting.activeMembers.map((m) => {
+      const cfg = meeting.memberSettings[m] || {};
+      const sid = meeting.sessions[m] || '未发言';
+      return `  - ${m}：\`${cfg.model || '-'}\`（强度：\`${cfg.effort || '-'}\`）· session \`${sid}\``;
+    }),
+    '',
+    '---',
+    '',
+  ];
+
+  for (const m of meeting.messages) {
+    const modeLabel = m.mode === 'parallel' ? ' · 并发' : '';
+    const meta = m.speaker === '用户'
+      ? m.ts
+      : `${m.ts} · ${m.model || '-'}/${m.effort || '-'} · ${((m.elapsedMs || 0) / 1000).toFixed(1)}s · ${m.resumed ? '续聊' : '新会话'}${modeLabel}${formatUsage(m.usage)}`;
+    lines.push(`### ${m.speaker}（${meta}）`, '', m.text, '');
+  }
+
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, lines.join('\r\n'), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+  meeting.savedPath = filePath;
+  meeting.dirty = false;
+  return filePath;
+}
+
+function endMeeting(reason = 'user-ended') {
+  if (meeting.ended) return meeting.ended;
+  const savedPath = saveMinutes();
+  const ended = {
+    at: new Date().toISOString(),
+    reason,
+    topic: meeting.topic,
+    messageCount: meeting.messages.length,
+    savedPath,
+    minutesText: fs.readFileSync(savedPath, 'utf8'),
+  };
+  meeting.ended = ended;
+  appendEvent(meeting.id, { type: 'meeting_end', payload: { ended } }, MEETING_DATA_ROOT);
+  broadcast('meeting_ended', ended);
+  broadcast('config', getPublicState());
+  return ended;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, obj) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+function openBrowser(url) {
+  spawn('cmd.exe', ['/c', 'start', '', url], { windowsHide: true, detached: true }).unref();
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  try {
+    if (req.method === 'GET' && ['/api/sticker', '/api/material', '/api/file'].includes(url.pathname)) {
+      const asset = await getRoundtableAsset(url, {
+        stickerRoot: CONFIG.stickerDir,
+        meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'),
+        minutesRoot: MINUTES_DIR,
+        codeRoot: __dirname,
+        activeMeetingId: meeting.id,
+      });
+      if (!asset) return sendJson(res, 404, { error: '文件不存在或不在白名单内' });
+      res.writeHead(200, {
+        'Content-Type': asset.mime,
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cache-Control': 'no-store',
+      });
+      res.end(asset.bytes);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/') {
+      const html = fs.readFileSync(PUBLIC_HTML, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(html);
+      return;
+    }
+
+    // 静态资源：固定路径白名单映射，不按 URL 拼路径（防穿越）
+    const STATIC_FILES = {
+      '/style.css': ['style.css', 'text/css; charset=utf-8'],
+      '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+      '/md-renderer.js': ['md-renderer.js', 'text/javascript; charset=utf-8'],
+      '/conflict-guard.js': ['conflict-guard.js', 'text/javascript; charset=utf-8'],
+      '/icon.png': ['icon.png', 'image/png'],
+      '/avatars/user.jpg': ['avatars/user.jpg', 'image/jpeg'],
+      '/avatars/zhaowei.jpg': ['avatars/zhaowei.jpg', 'image/jpeg'],
+      '/avatars/yan.jpg': ['avatars/yan.jpg', 'image/jpeg'],
+      '/avatars/yan.png': ['avatars/yan.png', 'image/png'],
+      '/avatars/yan-v3.png': ['avatars/yan-v3.png', 'image/png'],
+      '/avatars/zhaowei-v3.png': ['avatars/zhaowei-v3.png', 'image/png'],
+      '/avatars/xinglan.jpg': ['avatars/xinglan.jpg', 'image/jpeg'],
+      '/avatars/shijian.jpg': ['avatars/shijian.jpg', 'image/jpeg'],
+    };
+    if (req.method === 'GET' && Object.hasOwn(STATIC_FILES, url.pathname)) {
+      const [name, mime] = STATIC_FILES[url.pathname];
+      const fp = path.join(__dirname, 'public', name);
+      if (fs.existsSync(fp)) {
+        res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+        res.end(fs.readFileSync(fp));
+        return;
+      }
+    }
+
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      const iconPath = fs.existsSync(ICON_V2) ? ICON_V2 : ICON_FALLBACK;
+      if (fs.existsSync(iconPath)) {
+        res.writeHead(200, { 'Content-Type': 'image/x-icon' });
+        res.end(fs.readFileSync(iconPath));
+        return;
+      }
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/graph') {
+      const events = meeting.persisted ? readEvents(meeting.id, MEETING_DATA_ROOT) : [];
+      const responsibilities = Object.fromEntries(Object.keys(MEMBERS).map(member => [
+        member, meeting.tasks.flatMap(task => {
+          const role = Object.keys(task.assignment).find(name => task.assignment[name] === member);
+          return role ? [{ taskId: task.id, role }] : [];
+        }),
+      ]));
+      const activeTurnIds = [...activeAborts].map(turn => turn.turnId);
+      const nodes = projectRoundtableGraph({ members: MEMBERS, events, activeTurnIds, responsibilities })
+        .map(({ threadId, ...node }) => node);
+      return sendJson(res, 200, { meetingId: meeting.id, nodes, progress: projectProgress(events, nodes, Date.now(), meeting.tasks),
+        summaries: projectSummaries(events, { now: Date.now(), activeTurnIds }), inbox: inboxView(events) });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/state') {
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/quota') {
+      const members = Object.keys(MEMBERS).map(name => ({ name }));
+      const snapshot = await getQuotaSnapshot(meeting, members, {
+        memberDefs: Object.values(MEMBERS).map(({ id, runner }) => ({ id, runner })),
+      });
+      return sendJson(res, 200, snapshot);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/materials') {
+      const taskId = url.searchParams.get('taskId') || null;
+      const materials = await listMaterials({
+        meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'),
+        meetingId: meeting.id,
+        taskId,
+      });
+      return sendJson(res, 200, { meetingId: meeting.id, materials });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/materials') {
+      const body = await readJsonBody(req);
+      const meetingsRoot = path.join(MEETING_DATA_ROOT, '.meetings');
+      const entry = await saveMaterial({
+        meetingsRoot,
+        meetingId: meeting.id,
+        filename: body.filename,
+        contentBase64: body.contentBase64,
+        uploader: body.uploader || '用户',
+        taskId: body.taskId || null,
+      });
+      const materials = await listMaterials({ meetingsRoot, meetingId: meeting.id });
+      broadcast('materials_update', { meetingId: meeting.id, materials, added: entry });
+      return sendJson(res, 201, { ok: true, material: entry, materials });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write(`event: init\ndata: ${JSON.stringify(getPublicState())}\n\n`);
+      sseClients.add(res);
+      hadClientConnected = true;
+      cancelAutoExit();
+
+      req.on('close', () => {
+        sseClients.delete(res);
+        if (sseClients.size === 0 && hadClientConnected) {
+          scheduleAutoExit('browser-closed', EXIT_GRACE_MS);
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/client/leave') {
+      res.writeHead(204);
+      res.end();
+      if (sseClients.size === 0 && hadClientConnected) {
+        scheduleAutoExit('client-beacon-leave', EXIT_GRACE_MS);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/meeting/recovery') {
+      return sendJson(res, 200, { recoverable: meeting.persisted ? null : getRecoverableMeeting(MEETING_DATA_ROOT) });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/recover') {
+      const { meetingId } = await readJsonBody(req);
+      if (taskStatus().busy || meeting.persisted) return sendJson(res, 409, { error: '当前已有会议' });
+      if (typeof meetingId !== 'string' || !/^[\w-]{1,80}$/u.test(meetingId)) {
+        return sendJson(res, 400, { error: '会议编号无效' });
+      }
+      const restored = restoreMeeting(meetingId, MEETING_DATA_ROOT, createEmptyMeeting());
+      if (!restored) return sendJson(res, 404, { error: '没有可恢复的会议' });
+      meeting = restored;
+      if (meeting.recovery.chainOk) {
+        const events = readEvents(meetingId, MEETING_DATA_ROOT);
+        const starts = new Set(events.filter(event => event.type === 'turn_start' && event.payload?.task?.inboxId).map(event => event.turnId));
+        for (const entry of projectInbox(events).values()) {
+          if (entry.acked || entry.state === 'failed') continue;
+          const msgId = entry.msgId;
+          const event = starts.has(msgId)
+            ? { type: 'inbox_ack', payload: { msgId, turnId: msgId } }
+            : { type: 'inbox_fail', payload: { msgId, reason: '服务在回合启动前重启，请重新派发' } };
+          appendEvent(meetingId, event, MEETING_DATA_ROOT);
+        }
+        meeting.recovery = recoveryPlan(meetingId, MEETING_DATA_ROOT);
+      }
+      broadcast('reset', getPublicState());
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/retry') {
+      const { turnId } = await readJsonBody(req);
+      if (taskStatus().busy || !meeting.persisted) return sendJson(res, 409, { error: '当前不能继续回合' });
+      const plan = recoveryPlan(meeting.id, MEETING_DATA_ROOT);
+      const pending = plan.pendingTurns.find(turn => turn.turnId === turnId);
+      if (readEvents(meeting.id, MEETING_DATA_ROOT).some(event =>
+        event.type === 'turn_start' && event.turnId === turnId && event.payload?.task)) {
+        return sendJson(res, 409, { error: '任务回合请从任务卡处理' });
+      }
+      if (!plan.chainOk || !pending || !MEMBERS[pending.member]?.available) {
+        return sendJson(res, 409, { error: '没有可继续的回合' });
+      }
+      appendEvent(meeting.id, { type: 'interrupt', member: pending.member, turnId, payload: { reason: 'retry_requested' } }, MEETING_DATA_ROOT);
+      meeting.recovery = recoveryPlan(meeting.id, MEETING_DATA_ROOT);
+      executeOneTurn(pending.member).catch(error => broadcast('error', { speaker: pending.member, message: error.message }));
+      return sendJson(res, 202, { ok: true, speaker: pending.member });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/new') {
+      if (taskStatus().busy || inboxTickets.size) return sendJson(res, 409, { error: '当前仍有回合或排队任务，请先暂停' });
+      const body = await readJsonBody(req);
+      if (meeting.persisted && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end' }, MEETING_DATA_ROOT);
+      meeting = createEmptyMeeting(
+        body.topic,
+        body.activeMembers || meeting.activeMembers,
+        body.memberSettings || meeting.memberSettings,
+      );
+      persistMeeting();
+      broadcast('reset', getPublicState());
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/dispatch') {
+      const { meetingId, taskId, retry } = await readJsonBody(req);
+      let task = meeting.tasks.find(item => item.id === taskId);
+      if (meetingId !== meeting.id || !task || (meeting.recovery && !meeting.recovery.chainOk)) {
+        return sendJson(res, 409, { error: '当前不能派发这张任务卡' });
+      }
+      let delivery;
+      try {
+        task = await freezeTaskContext(task);
+        delivery = await prepareTaskDelivery(task, {
+          meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId,
+          workspaceRoot: MEMBERS[task.assignment.executor]?.workspace ?? null,
+        });
+      } catch (error) {
+        return sendJson(res, 409, { error: error.message });
+      }
+      if (meeting.id !== meetingId || !meeting.tasks.includes(task) || !delivery ||
+          !meeting.activeMembers.includes(delivery.recipient) || !MEMBERS[delivery.recipient]?.available) {
+        return sendJson(res, 409, { error: '任务、成员或会议状态已变化，请刷新' });
+      }
+      const { state: dispatchState, writeActivityObserved, turnId } = taskDeliveryStatus(readEvents(meetingId, MEETING_DATA_ROOT), delivery);
+      if (dispatchState !== 'undispatched' && !(dispatchState === 'start_failed' && retry === true)) {
+        const reasons = {
+          completed: '本次派发已完成',
+          unconfirmed: writeActivityObserved
+            ? '请先核对任务文件和执行结果。日志记录了写入或编辑工具调用。'
+            : '请先核对任务文件和执行结果。终端命令等操作可能已经改动文件。',
+          start_failed: '确认进程未启动，可手动重试一次',
+          retry_exhausted: '启动重试已用完',
+        };
+        return sendJson(res, 409, { error: reasons[dispatchState], dispatchState, writeActivityObserved, turnId });
+      }
+
+      if (isTaskQueued(task)) return sendJson(res, 409, { error: '任务已经排队' });
+      try {
+        const claim = reservations.reserve(delivery);
+        if (claim.conflict === 'file' || claim.conflict === 'card') {
+          return sendJson(res, 409, { error: '声明的写入文件或任务卡已经被占用' });
+        }
+        claim.release?.();
+      } catch (error) {
+        return sendJson(res, 409, { error: error.message });
+      }
+      const nextTurnId = randomUUID();
+      enqueueTask(delivery, task, nextTurnId);
+      return sendJson(res, 202, { ok: true, recipient: delivery.recipient, role: delivery.role, turnId: nextTurnId });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/writeback') {
+      const { meetingId, taskId, revision } = await readJsonBody(req);
+      const card = meeting.tasks.find(task => task.id === taskId);
+      if (meetingId !== meeting.id || card?.status !== 'writeback_pending' || card.revision !== revision ||
+          (meeting.recovery && !meeting.recovery.chainOk)) {
+        return sendJson(res, 409, { error: '该任务当前无法写回，请刷新核对' });
+      }
+      const staged = card.staging;
+      if (!staged?.manifestHash || !/^[a-f0-9-]{36}$/.test(staged.id)) {
+        return sendJson(res, 409, { error: '暂存清单缺少完整性记录，请人工核对' });
+      }
+      const dir = path.join(MEETING_DATA_ROOT, '.meetings', meetingId, 'staging', staged.id);
+      const workspaceRoot = MEMBERS[card.assignment.executor]?.workspace;
+      const claim = reservations.reserve({ recipient: card.assignment.executor, taskId,
+        role: 'executor', workspaceRoot, writablePaths: card.writablePaths });
+      if (claim.conflict) return sendJson(res, 409, { error: '成员、任务或文件正在被其他回合使用' });
+      try {
+        const update = (status, writeback, nextRevision = card.revision + 1) => {
+          const next = { ...card, status, revision: nextRevision, writeback };
+          const tasks = meeting.tasks.map(task => task.id === taskId ? next : task);
+          appendEvent(meetingId, { type: 'meeting_config', payload: { ...meetingMetadata(meeting), tasks } }, MEETING_DATA_ROOT);
+          meeting.tasks = tasks;
+          meeting.dirty = true;
+          broadcast('config', getPublicState());
+          return next;
+        };
+        const manifest = fs.readFileSync(path.join(dir, 'manifest.json'));
+        if (createHash('sha256').update(manifest).digest('hex') !== staged.manifestHash ||
+            JSON.parse(manifest).root !== fs.realpathSync(workspaceRoot)) {
+          const reason = '暂存清单或工作区已改变';
+          return sendJson(res, 409, { error: reason, task: update('writeback_conflict', { reason }) });
+        }
+        // 先保留写回意图。重启看到这条记录时，不自动重试可能已部分完成的写回。
+        update('writeback_unconfirmed', { reason: '写回已发起，完成情况待核对' });
+        let result;
+        try {
+          result = commitStaging(dir, { approvedChanges: staged.changes });
+        } catch {
+          return sendJson(res, 409, { error: '写回中断，请核对文件', task: update('writeback_unconfirmed', { reason: '写回中断，部分文件可能已改变' }, card.revision + 2) });
+        }
+        if (!result.ok) {
+          const status = result.reason === 'already_committed' ? 'writeback_unconfirmed' : 'writeback_conflict';
+          return sendJson(res, 409, { error: '写回未完成，请核对任务卡', task: update(status, { reason: result.reason, conflicts: result.conflicts }, card.revision + 2) });
+        }
+        return sendJson(res, 200, { task: update('accepted', { applied: result.changes.length }, card.revision + 2) });
+      } finally {
+        claim.release();
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/tasks') {
+      const body = await readJsonBody(req);
+      if (body.meetingId !== meeting.id) return sendJson(res, 409, { error: '会议已切换，请刷新' });
+      if (meeting.recovery && !meeting.recovery.chainOk) {
+        return sendJson(res, 409, { error: '恢复记录已断链，当前会议只读' });
+      }
+      const task = meeting.tasks.find(item => item.id === body.id);
+      const event = body.action === 'create' ? { ...body, id: randomUUID() } : { ...body };
+      delete event.staging;
+      delete event.context; delete event.contextHistory; // 快照引用只能由服务端冻结
+      let next;
+      try {
+        next = applyTaskEvent(task, event, meeting.activeMembers);
+      } catch (error) {
+        return sendJson(res, 409, { error: error.message });
+      }
+      const tasks = task ? meeting.tasks.map(item => item.id === task.id ? next : item) : [...meeting.tasks, next];
+      persistMeeting();
+      appendEvent(meeting.id, { type: 'meeting_config', payload: { ...meetingMetadata(meeting), tasks } }, MEETING_DATA_ROOT);
+      meeting.tasks = tasks;
+      meeting.dirty = true;
+      broadcast('config', getPublicState());
+      return sendJson(res, 200, { task: next });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/config') {
+      const body = await readJsonBody(req);
+      if (taskStatus().busy && (Array.isArray(body.activeMembers) || Array.isArray(body.memberOrder))) {
+        return sendJson(res, 409, { error: '当前有成员正在发言，发言期间已锁定成员顺序' });
+      }
+      persistMeeting();
+      let topicNotice = null;
+      if (typeof body.topic === 'string') {
+        const nextTopic = body.topic.trim() || meeting.automaticTopic;
+        if (nextTopic !== meeting.topic && nextTopic !== meeting.automaticTopic) {
+          topicNotice = `用户把议题改为：${nextTopic}`;
+        }
+        meeting.topic = nextTopic;
+      }
+      if (Array.isArray(body.memberOrder)) {
+        const allIds = Object.keys(MEMBERS);
+        const validOrder = body.memberOrder.filter((m, idx, arr) => MEMBERS[m] && arr.indexOf(m) === idx);
+        for (const id of allIds) {
+          if (!validOrder.includes(id)) validOrder.push(id);
+        }
+        meeting.memberOrder = validOrder;
+        const activeSet = new Set(meeting.activeMembers);
+        meeting.activeMembers = validOrder.filter((m) => activeSet.has(m) && MEMBERS[m]?.available);
+      }
+      if (Array.isArray(body.activeMembers)) {
+        const wanted = new Set(body.activeMembers.filter((m) => MEMBERS[m]?.available));
+        meeting.activeMembers = meeting.memberOrder.filter((m) => wanted.has(m));
+      }
+      if (body.memberSettings && typeof body.memberSettings === 'object') {
+        for (const [m, cfg] of Object.entries(body.memberSettings)) {
+          if (meeting.memberSettings[m] && cfg && typeof cfg === 'object') {
+            if (typeof cfg.model === 'string' && cfg.model.trim()) meeting.memberSettings[m].model = cfg.model.trim();
+            if (typeof cfg.effort === 'string' && cfg.effort.trim()) meeting.memberSettings[m].effort = cfg.effort.trim();
+          }
+        }
+      }
+      let topicNoticeMsg = null;
+      if (topicNotice) {
+        meeting.turnSeq += 1;
+        topicNoticeMsg = {
+          id: `m-${Date.now()}-${meeting.turnSeq}`,
+          speaker: '系统',
+          text: topicNotice,
+          isPass: false,
+          system: true,
+          ts: new Date().toISOString(),
+        };
+        meeting.messages.push(topicNoticeMsg);
+        meeting.dirty = true;
+        broadcast('message', topicNoticeMsg);
+      }
+      appendEvent(meeting.id, {
+        type: 'meeting_config',
+        payload: topicNoticeMsg
+          ? { ...meetingMetadata(meeting), topicNotice: topicNoticeMsg }
+          : meetingMetadata(meeting),
+      }, MEETING_DATA_ROOT);
+      broadcast('config', getPublicState());
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/user/message') {
+      const body = await readJsonBody(req);
+      const text = String(body.text || '').trim();
+      if (!text) return sendJson(res, 400, { error: '消息不能为空' });
+      persistMeeting();
+      meeting.turnSeq += 1;
+      const msg = {
+        id: `m-${Date.now()}-${meeting.turnSeq}`,
+        speaker: '用户',
+        text,
+        interrupt: busy,
+        isPass: false,
+        ts: new Date().toISOString(),
+      };
+      appendEvent(meeting.id, { type: 'user_message', payload: { message: msg, queued: busy } }, MEETING_DATA_ROOT);
+      meeting.messages.push(msg);
+      meeting.dirty = true;
+      broadcast('message', msg);
+
+      if (busy) {
+        meeting.pendingUserMsg = msg;
+        const current = currentMode === 'sequential' ? activeAborts.values().next().value : null;
+        current?.requestInterjection();
+        broadcast('notice', { text: current
+          ? '插话已保存。当前工具完成后由同一成员接着回应。'
+          : '插话已保存，将由下一位发言成员优先回应。' });
+      }
+
+      const autoSteps = Number(body.autoSteps || 0);
+      const autoUntil = body.untilDone === true || body.mode === 'until';
+      if ((autoSteps > 0 || autoUntil) && !taskStatus().busy) {
+        runAutoDiscussion(autoSteps || 8, autoUntil);
+      }
+      return sendJson(res, 200, { ok: true, msg });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/step') {
+      if (taskStatus().busy) return sendJson(res, 409, { error: '已有成员正在发言' });
+      const body = await readJsonBody(req);
+      const who = body.who || null;
+      const chosen = who || pickNextSpeaker(true);
+      executeOneTurn(chosen).catch((err) => broadcast('error', { speaker: chosen, message: err.message }));
+      return sendJson(res, 202, { ok: true, speaker: chosen });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/parallel') {
+      if (taskStatus().busy) return sendJson(res, 409, { error: '当前已有讨论正在进行中' });
+      const body = await readJsonBody(req);
+      executeParallelRound(body.members || null).catch((err) => broadcast('error', { speaker: '系统', message: err.message }));
+      return sendJson(res, 202, { ok: true, members: meeting.activeMembers });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/auto') {
+      if (taskStatus().busy) return sendJson(res, 409, { error: '讨论正在进行中' });
+      const body = await readJsonBody(req);
+      const untilDone = body.untilDone === true || body.mode === 'until';
+      runAutoDiscussion(body.steps || 8, untilDone);
+      return sendJson(res, 202, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/stop') {
+      autoRemaining = 0;
+      abortAllActive();
+      broadcastStatus();
+      broadcast('notice', { text: '已暂停讨论。' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/end') {
+      if (busy) return sendJson(res, 409, { error: '当前有成员正在发言，先暂停再散会' });
+      if (meeting.ended) return sendJson(res, 200, { ok: true, ended: meeting.ended });
+      const ended = endMeeting('user-ended');
+      return sendJson(res, 200, { ok: true, ended });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/meeting/save') {
+      if (meeting.ended) return sendJson(res, 409, { error: '会议已结束，请先新建会议' });
+      const savedPath = saveMinutes();
+      broadcast('saved', { savedPath });
+      return sendJson(res, 200, { ok: true, savedPath });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/shutdown') {
+      if (meeting.persisted && !meeting.ended && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end' }, MEETING_DATA_ROOT);
+      sendJson(res, 200, { ok: true });
+      gracefulShutdown('manual-shutdown');
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not Found' });
+  } catch (err) {
+    sendJson(res, 500, { error: err.message });
+  }
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    const existingUrl = `http://127.0.0.1:${requestedPort}`;
+    console.log(`[roundtable] 端口 ${requestedPort} 已有圆桌服务运行，直接打开已有页面: ${existingUrl}`);
+    if (!noOpen) openBrowser(existingUrl);
+    process.exit(0);
+  }
+  console.error('[roundtable] 服务启动失败:', err);
+  process.exit(1);
+});
+
+server.listen(requestedPort, '127.0.0.1', () => {
+  const addr = server.address();
+  const url = `http://127.0.0.1:${addr.port}`;
+  console.log(`[roundtable] AI 圆桌自由讨论沙龙 v3 已启动: ${url}`);
+  if (autoExitOnClose) {
+    console.log(`[roundtable] 自动散会已开启：关闭全部浏览器标签页约 ${EXIT_GRACE_MS / 1000}s 后自动退出（零后台常驻）。`);
+    scheduleAutoExit('startup-no-client', STARTUP_GRACE_MS);
+  }
+  if (!noOpen) {
+    openBrowser(url);
+  }
+});
