@@ -15,8 +15,10 @@ export function applyTaskEvent(task, event, memberIds) {
     const assignment = { executor, reviewer };
     if (action === 'create') {
       if (task || !event.title?.trim() || !event.criteria?.trim()) throw new Error('Invalid task');
+      const writablePaths = normalizeWritablePaths(event.writablePaths);
+      const hardChecks = normalizeHardChecks(event.hardChecks, writablePaths, event.stageWrites === true);
       return { id: event.id, title: event.title, criteria: event.criteria, assignment,
-        writablePaths: normalizeWritablePaths(event.writablePaths),
+        writablePaths, ...(hardChecks.length ? { hardChecks } : {}),
         contextFiles: normalizeContextFiles(event.contextFiles), context: null,
         autoReview: event.autoReview === true,
         stageWrites: event.stageWrites === true,
@@ -25,7 +27,8 @@ export function applyTaskEvent(task, event, memberIds) {
     checkRevision(task, event);
     if (executor !== task.assignment.executor) {
       return { ...task, assignment, status: 'assigned', evidence: null, review: null, staging: null,
-        dispatchId: task.revision + 1, revision: task.revision + 1 };
+        dispatchId: task.revision + 1, revision: task.revision + 1, userAction: null,
+        ...(task.hardChecks?.length ? { hardCheckResults: [] } : {}) };
     }
     return { ...task, assignment, revision: task.revision + 1, dispatchId: currentDispatchId(task) };
   }
@@ -34,10 +37,23 @@ export function applyTaskEvent(task, event, memberIds) {
     if (event.dispatchId !== currentDispatchId(task)) throw new Error('Unavailable task dispatch');
     if (task.stageWrites && task.writablePaths.length && !event.staging) throw new Error('暂存任务缺少运行器登记的改动清单');
     return { ...task, revision: task.revision + 1, dispatchId: currentDispatchId(task),
-      status: 'review', evidence: event.evidence, review: null, staging: event.staging ?? null };
+      status: 'review', evidence: event.evidence, review: null, staging: event.staging ?? null,
+      ...(task.hardChecks?.length ? { hardCheckResults: event.hardCheckResults ?? [] } : {}) };
+  }
+  if (action === 'await_user' && task && actor === task.assignment.executor &&
+      ['assigned', 'returned'].includes(task.status) && event.dispatchId === currentDispatchId(task)) {
+    checkRevision(task, event);
+    return { ...task, revision: task.revision + 1, status: 'awaiting_user', userAction: event.userAction };
   }
   checkRevision(task, event);
   const next = { ...task, revision: task.revision + 1 };
+  if (task.status === 'awaiting_user' && action === 'user_action_result') {
+    const userAction = { ...task.userAction, result: event.result };
+    if (event.result.state === 'verified' || event.result.state === 'reported') {
+      return { ...next, status: 'assigned', dispatchId: next.revision, userAction };
+    }
+    return { ...next, userAction };
+  }
   // 主持人「更新上下文」：只在待提交/已退回时清掉冻结快照，下次派发重新读取源文件
   if (action === 'refresh_context') {
     if (!['assigned', 'returned'].includes(task.status) || !task.contextFiles?.length) throw new Error('当前不能更新上下文');
@@ -45,11 +61,14 @@ export function applyTaskEvent(task, event, memberIds) {
   }
   if (task.status === 'review' && actor === task.assignment.reviewer) {
     if (action === 'accept') {
+      assertHardChecksPassed(task, event.hardCheckResults);
       const reason = typeof event.reason === 'string' && event.reason.trim() ? event.reason.trim() : null;
-      return { ...next, status: task.staging ? 'writeback_pending' : 'accepted', review: reason ? { actor, reason } : { actor } };
+      return { ...next, status: task.staging ? 'writeback_pending' : 'accepted', review: reason ? { actor, reason } : { actor },
+        ...(task.hardChecks?.length ? { hardCheckResults: event.hardCheckResults } : {}) };
     }
     if (action === 'return' && event.reason?.trim()) {
-      return { ...next, status: 'returned', dispatchId: next.revision, review: { actor, reason: event.reason.trim() } };
+      return { ...next, status: 'returned', dispatchId: next.revision, review: { actor, reason: event.reason.trim() },
+        ...(event.hardCheckResults ? { hardCheckResults: event.hardCheckResults } : {}) };
     }
   }
   throw new Error('Invalid task transition');
@@ -102,10 +121,44 @@ export function taskSubmissionFromResult(task, delivery, text) {
       task.assignment.executor !== delivery.recipient || currentDispatchId(task) !== delivery.dispatchId ||
       !['assigned', 'returned'].includes(task.status)) return null;
   const result = extractStructuredJson(text, 8000);
+  if (result?.status === 'awaiting_user') {
+    const userAction = parseUserAction(result.userAction);
+    return userAction ? { action: 'await_user', id: task.id, actor: delivery.recipient,
+      revision: task.revision, dispatchId: delivery.dispatchId, userAction } : null;
+  }
   if (!result || result.status !== 'submitted' || typeof result.evidence !== 'string' ||
       !result.evidence.trim() || result.evidence.length > 4000) return null;
   return { action: 'submit', id: task.id, actor: delivery.recipient,
     dispatchId: delivery.dispatchId, evidence: result.evidence.trim() };
+}
+
+function parseUserAction(value) {
+  if (typeof value?.instruction !== 'string' || !value.instruction.trim() || value.instruction.length > 1500) return null;
+  const instruction = value.instruction.trim();
+  const check = value.verification;
+  if (check === undefined) return { instruction };
+  if (check?.kind !== 'github_main' || typeof check.owner !== 'string' ||
+      !/^[a-z\d](?:[a-z\d-]{0,38})$/i.test(check.owner) || typeof check.repo !== 'string' ||
+      !/^[a-z\d_.-]{1,100}$/i.test(check.repo) || check.repo === '.' || check.repo === '..' ||
+      typeof check.commit !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(check.commit)) return null;
+  return { instruction, verification: { kind: check.kind, owner: check.owner, repo: check.repo,
+    commit: check.commit.toLowerCase() } };
+}
+
+export async function verifyUserAction(check) {
+  if (!check) return { state: 'reported', message: '用户已确认操作完成，尚无自动核对结果。' };
+  const url = new URL('https://api.github.com');
+  url.pathname = ['/repos', check.owner, check.repo, 'git', 'ref', 'heads', 'main'].join('/');
+  try {
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { Accept: 'application/vnd.github+json' } });
+    if (!response.ok) return { state: 'blocked', message: '暂未读到公开的 main 分支（HTTP ' + response.status + '）。' };
+    const sha = (await response.json()).object?.sha?.toLowerCase();
+    if (sha === check.commit) return { state: 'verified', message: 'GitHub main 已核对：' + sha };
+    return { state: 'blocked', message: 'GitHub main 当前提交与目标不一致：' + (sha || '未返回提交号') };
+  } catch {
+    return { state: 'blocked', message: '暂时无法连接 GitHub 核对 main，可以稍后重试。' };
+  }
 }
 
 export function taskReviewFromResult(task, delivery, text) {
@@ -151,6 +204,8 @@ export async function prepareTaskDelivery(task, { meetingsRoot, meetingId, works
     workspaceRoot,
     evidence: role === 'reviewer' ? task.evidence : null,
     returnReason: task.status === 'returned' ? task.review?.reason ?? null : null,
+    ...(task.userAction?.result ? { userAction: task.userAction } : {}),
+    ...(task.hardChecks?.length ? { hardChecks: task.hardChecks, hardCheckResults: task.hardCheckResults ?? [] } : {}),
     materials: materials.map(({ filename, localPath }) => ({ filename, localPath })),
     ...(context ? { context } : {}),
   };
@@ -180,6 +235,45 @@ export function normalizeWritablePaths(paths) {
     if (!unique.has(key)) unique.set(key, relative);
   }
   return [...unique.values()];
+}
+
+function normalizeHardChecks(checks, writablePaths, stagingEnabled) {
+  if (checks === undefined || (Array.isArray(checks) && checks.length === 0)) return [];
+  if (!Array.isArray(checks) || checks.length > 20 || !stagingEnabled) {
+    throw new Error('硬门禁需要开启暂存写入，每张卡最多设置 20 项。');
+  }
+  const allowed = new Map(writablePaths.map(rel => [rel.toLowerCase(), rel]));
+  const seen = new Set();
+  return checks.map(check => {
+    if (check?.kind !== 'staged_sha256' || typeof check.path !== 'string' ||
+        typeof check.sha256 !== 'string' || !/^[a-f\d]{64}$/i.test(check.sha256)) {
+      throw new Error('硬门禁需要填写完整的 SHA-256 和暂存文件路径。');
+    }
+    const [rel] = normalizeWritablePaths([check.path]);
+    const key = rel.toLowerCase();
+    if (!allowed.has(key) || seen.has(key)) throw new Error('硬门禁文件必须在可写清单中，每个文件只能指定一次。');
+    seen.add(key);
+    return { kind: check.kind, path: allowed.get(key), sha256: check.sha256.toLowerCase() };
+  });
+}
+
+export function evaluateHardChecks(task, changes = null) {
+  const byPath = new Map((changes ?? []).map(change => [change.rel.replace(/\\/g, '/').toLowerCase(), change]));
+  return (task?.hardChecks ?? []).map(check => {
+    const file = byPath.get(check.path.toLowerCase());
+    const actual = file?.after ?? null;
+    return { path: check.path, expected: check.sha256, actual,
+      status: !file ? 'pending' : actual === check.sha256 ? 'pass' : 'fail' };
+  });
+}
+
+export function assertHardChecksPassed(task, results) {
+  if (!task?.hardChecks?.length) return;
+  if (!Array.isArray(results) || results.length !== task.hardChecks.length ||
+      task.hardChecks.some((check, i) => results[i]?.path !== check.path ||
+        results[i]?.expected !== check.sha256 || results[i]?.actual !== check.sha256 || results[i]?.status !== 'pass')) {
+    throw new Error('硬门禁未全部通过，无法通过验收或写回。');
+  }
 }
 
 function currentDispatchId(task) {

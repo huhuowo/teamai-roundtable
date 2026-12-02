@@ -263,6 +263,7 @@ export function spawnWithControl(command, args, { cwd, env, stdinText, timeoutMs
 
 function parseCodexJsonl(stdout) {
   let sessionId = null;
+  let usage = null;
   const texts = [];
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -280,15 +281,23 @@ function parseCodexJsonl(stdout) {
           }
         }
       }
-      if (ev.type === 'turn.completed' && typeof ev.text === 'string') {
-        texts.push(ev.text);
+      if (ev.type === 'turn.completed') {
+        if (typeof ev.text === 'string') texts.push(ev.text);
+        const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+        const inputTokens = count(ev.usage?.input_tokens);
+        const outputTokens = count(ev.usage?.output_tokens);
+        if (inputTokens !== null || outputTokens !== null) {
+          const cached = count(ev.usage?.cached_input_tokens);
+          const cacheReadTokens = cached !== null && (inputTokens === null || cached <= inputTokens) ? cached : null;
+          usage = { source: 'cli_result', inputTokens, outputTokens, cacheReadTokens };
+        }
       }
     } catch {
       // skip non-json line
     }
   }
   const text = texts.length > 0 ? texts[texts.length - 1].trim() : '';
-  return { sessionId, text };
+  return { sessionId, text, usage };
 }
 
 function parseDshJsonl(stdout) {
@@ -726,9 +735,11 @@ export async function runMemberTurn({
     if (chosenEffort && chosenEffort !== 'default') {
       extraFlags.push('-c', `model_reasoning_effort="${chosenEffort}"`);
     }
+    // Pass shared permissions on exec before the resume subcommand.
+    const sandboxArgs = [...sharedDirArgs(), '--skip-git-repo-check', '-s', 'danger-full-access'];
     const args = sessionId
-      ? ['exec', 'resume', sessionId, '--json', '--skip-git-repo-check', ...extraFlags, '-']
-      : ['exec', '--json', ...(memberCwd(def, workingDirectory) ? ['-C', memberCwd(def, workingDirectory)] : []), ...sharedDirArgs(), '--skip-git-repo-check', '-s', 'danger-full-access', ...extraFlags, '-'];
+      ? ['exec', ...sandboxArgs, ...extraFlags, 'resume', sessionId, '--json', '-']
+      : ['exec', '--json', ...(memberCwd(def, workingDirectory) ? ['-C', memberCwd(def, workingDirectory)] : []), ...sandboxArgs, ...extraFlags, '-'];
     const { code, stdout } = await spawnWithControl(bin, args, {
       cwd: memberCwd(def, workingDirectory),
       stdinText: prompt,
@@ -748,6 +759,7 @@ export async function runMemberTurn({
       sessionId: parsed.sessionId || sessionId,
       resumed: Boolean(sessionId),
       text: parsed.text,
+      usage: parsed.usage,
       elapsedMs: Date.now() - started,
     };
   }

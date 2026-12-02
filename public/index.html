@@ -70,6 +70,7 @@
 
     <details class="fold-box" open><summary>回合进度</summary><div id="progressList" class="fold-body muted">暂无回合进度</div></details>
     <details id="summaryBox" class="fold-box"><summary id="summaryTitle">阶段摘要（0）</summary><div id="summaryList" class="fold-body muted">暂无摘要</div></details>
+    <details id="blindDecisionPanel" hidden><summary>盲轮结果与分支决策</summary><div id="blindDecisionBody"></div></details>
     <details id="taskPanel" open><summary>本场任务</summary><div id="taskCards"></div></details>
     <div class="aside-footer">
       <div class="btn-row">
@@ -102,6 +103,16 @@
       <div class="composer-top">
         <div class="btn-row wrap">
           <button id="parallelBtn" class="btn" title="全员同步独立作答">并发齐答</button>
+          <details class="same-topic">
+            <summary class="btn">同题</summary>
+            <div class="same-topic-panel">
+              <button id="blindProposeBtn" class="btn" type="button" aria-describedby="sameTopicProposeHint blindScope">提案</button>
+              <small id="sameTopicProposeHint">成员各自只看输入框里的题面，收齐后公开提案。</small>
+              <button id="blindReviewBtn" class="btn" type="button" aria-describedby="sameTopicReviewHint blindScope" disabled>评审</button>
+              <small id="sameTopicReviewHint">成员只收到题面和上一批的编号提案，收齐后公开评审。</small>
+              <small id="blindScope" class="muted">圆桌限制随提示词发送的会议内容。成员仍能访问其有权限读取的本机文件。</small>
+            </div>
+          </details>
           <label class="composer-label" for="stepsSelect">顺序接力</label>
           <select id="stepsSelect" class="select">
             <option value="4">1轮 / 4步</option>

@@ -336,10 +336,99 @@ function renderRecoveryBanner(recoveryInfo, recoverableList = []) {
 }
 
 let taskSnapshot;
+let pendingActionDialog;
+let actionNoticeMeeting;
+const promptedActions = new Set();
+
+function openTaskAction(meetingId, initialTask) {
+  pendingActionDialog?.close();
+  const taskId = initialTask.id;
+  const writing = initialTask.status === 'writeback_pending';
+  const dialog = el('dialog', 'task-action-dialog');
+  const title = el('h2', null, initialTask.title);
+  title.id = 'taskActionTitle';
+  dialog.setAttribute('aria-labelledby', title.id);
+  const instruction = el('p', null, writing ? '暂存改动已经验收。确认后写回原文件。' : initialTask.userAction.instruction);
+  const status = el('p', null, initialTask.userAction?.result?.message || '');
+  status.setAttribute('role', 'status');
+  const details = el('textarea');
+  details.setAttribute('aria-label', '遇到的问题');
+  details.placeholder = '遇到的问题（可选）';
+  details.maxLength = 1500;
+  const buttons = el('div', 'task-action-buttons');
+  const confirm = el('button', 'btn', writing ? '确认写回' : '已完成，开始核对');
+  const problem = el('button', 'btn', '遇到问题');
+  const later = el('button', 'btn', '稍后处理');
+  if (!writing) buttons.append(problem);
+  buttons.prepend(confirm);
+  buttons.append(later);
+  dialog.append(title, instruction, status);
+  if (!writing) dialog.append(details);
+  dialog.append(buttons);
+
+  const send = async action => {
+    const task = state?.meeting?.id === meetingId && state.meeting.tasks.find(item => item.id === taskId);
+    if (!task || task.status !== initialTask.status) {
+      status.textContent = '待办已变化，请从侧栏重新打开。';
+      confirm.disabled = problem.disabled = true;
+      return;
+    }
+    confirm.disabled = problem.disabled = true;
+    try {
+      const args = { meetingId, taskId, revision: task.revision };
+      if (writing) {
+        await api('/api/meeting/tasks/writeback', args);
+        dialog.close();
+        showToast('已写回');
+        return;
+      }
+      const { task: next, continuation } = await api('/api/meeting/tasks/user-action', { ...args, action, details: details.value });
+      if (next.status === 'awaiting_user') {
+        status.textContent = next.userAction.result.message;
+        return;
+      }
+      dialog.close();
+      const message = next.userAction.result.message;
+      showToast(continuation?.queued ? message + ' 已安排继续。'
+        : message + ' 可从任务卡继续派工。' + (continuation?.error ? ' ' + continuation.error : ''));
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      confirm.disabled = problem.disabled = false;
+    }
+  };
+  confirm.addEventListener('click', () => send('confirm'));
+  problem.addEventListener('click', () => send('problem'));
+  later.addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (pendingActionDialog === dialog) pendingActionDialog = null;
+  });
+  if ('Notification' in window && Notification.permission === 'default') {
+    const enable = el('button', 'btn', '开启系统提醒');
+    enable.addEventListener('click', async () => {
+      try {
+        const permission = await Notification.requestPermission();
+        if (permission === 'granted') enable.remove();
+      } catch {
+        status.textContent = '浏览器暂时无法开启系统提醒。';
+      }
+    });
+    buttons.append(enable);
+  }
+  pendingActionDialog = dialog;
+  document.body.append(dialog);
+  dialog.show();
+}
 
 function renderTaskCards() {
   if (!state?.meeting?.tasks) return;
   const { id: meetingId, activeMembers, tasks } = state.meeting;
+  if (actionNoticeMeeting !== meetingId) {
+    pendingActionDialog?.close();
+    promptedActions.clear();
+    actionNoticeMeeting = meetingId;
+  }
   const key = JSON.stringify([meetingId, activeMembers, tasks]);
   if (key === taskSnapshot) return;
   taskSnapshot = key;
@@ -390,13 +479,17 @@ function renderTaskCards() {
     const contextFiles = field(create, '上下文文件（相对执行人工作区，每行一项，首次派发时冻结成快照，最多 20 项）', 'textarea');
     const stageWrites = field(create, '先改暂存副本，验收后手动写回', 'input');
     stageWrites.type = 'checkbox';
+    const hardChecks = field(create, '硬门禁（可选，每行填写 SHA-256 和可写文件路径，中间用空格分隔）', 'textarea');
     const autoReview = field(create, '提交后自动派发给验收人', 'input');
     autoReview.type = 'checkbox';
     const assignment = assignmentFields(create);
     const lines = el => el.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
-    button(create, '添加', () => ({ action: 'create', title: title.value, criteria: criteria.value, autoReview: autoReview.checked, stageWrites: stageWrites.checked && lines(paths).length > 0, writablePaths: lines(paths), contextFiles: lines(contextFiles), assignment: assignment() }));
+    button(create, '添加', () => ({ action: 'create', title: title.value, criteria: criteria.value, autoReview: autoReview.checked, stageWrites: stageWrites.checked && lines(paths).length > 0, writablePaths: lines(paths), contextFiles: lines(contextFiles), hardChecks: lines(hardChecks).map(line => {
+      const [sha256 = '', path = ''] = line.split(/\s(.+)/, 2);
+      return { kind: 'staged_sha256', path: path.trim(), sha256 };
+    }), assignment: assignment() }));
   }
-  const statuses = { assigned: '待提交', review: '待验收', returned: '已退回', accepted: '已验收', writeback_pending: '待写回', writeback_conflict: '写回冲突', writeback_unconfirmed: '写回待核对' };
+  const statuses = { assigned: '待提交', review: '待验收', awaiting_user: '等待你操作', returned: '已退回', accepted: '已验收', writeback_pending: '待写回', writeback_conflict: '写回冲突', writeback_unconfirmed: '写回待核对' };
   for (const task of tasks) {
     const card = add(cards, 'fieldset');
     add(card, 'legend', task.title + ' · ' + statuses[task.status]);
@@ -411,6 +504,12 @@ function renderTaskCards() {
         button(card, '更新上下文（下次派发读新版）', () => ({ action: 'refresh_context', id: task.id, revision: task.revision }));
       }
     }
+    for (const check of task.hardChecks ?? []) {
+      const result = task.hardCheckResults?.find(item => item.path === check.path);
+      const label = { pass: '通过', fail: '失败', pending: '待核验' }[result?.status] || '待核验';
+      add(card, 'p', '硬门禁 ' + label + ' · ' + check.path + ' · 目标 ' + check.sha256 +
+        (result?.actual ? ' · 实测 ' + result.actual : ''));
+    }
     if (task.evidence) add(card, 'p', '交付证据：' + task.evidence);
     if (task.review?.reason) add(card, 'p', (task.status === 'returned' ? '退回理由：' : '验收理由：') + task.review.reason);
     if (task.staging) {
@@ -423,22 +522,23 @@ function renderTaskCards() {
     if (task.writeback?.reason) {
       add(card, 'p', writebackReasons[task.writeback.reason] || task.writeback.reason);
     }
-    if (task.status === 'writeback_pending') {
-      const apply = add(card, 'button', '写回已验收改动');
-      apply.type = 'button';
-      apply.addEventListener('click', async () => {
-        apply.disabled = true;
-        try {
-          await api('/api/meeting/tasks/writeback', { meetingId, taskId: task.id, revision: task.revision });
-          showToast('已写回');
-        } catch (error) {
-          showToast(error.message);
-        } finally {
-          apply.disabled = false;
+    if (['awaiting_user', 'writeback_pending'].includes(task.status)) {
+      const writing = task.status === 'writeback_pending';
+      const action = add(card, 'button', writing ? '写回已验收改动' : '查看用户待办');
+      action.type = 'button';
+      action.addEventListener('click', () => openTaskAction(meetingId, task));
+      if (task.userAction?.result) add(card, 'p', task.userAction.result.message);
+      const noticeKey = JSON.stringify([task.id, task.dispatchId, task.status]);
+      if (!promptedActions.has(noticeKey)) {
+        promptedActions.add(noticeKey);
+        if (!pendingActionDialog?.open) openTaskAction(meetingId, task);
+        if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+          try { new Notification('AI 圆桌需要你操作', { body: writing ? '有已验收的任务等待写回。' : '有任务等待你处理。', icon: '/icon.png' }); } catch {}
         }
-      });
+      }
+      continue;
     }
-    if (['accepted', 'writeback_pending', 'writeback_conflict', 'writeback_unconfirmed'].includes(task.status)) continue;
+    if (['accepted', 'writeback_conflict', 'writeback_unconfirmed'].includes(task.status)) continue;
     const upload = add(card, 'button', '上传本卡材料');
     upload.type = 'button';
     upload.addEventListener('click', () => window.roundtableMaterials.pickAndUpload(task.id));
@@ -493,11 +593,138 @@ function hideEnded() {
   if (overlay) overlay.classList.add('hidden');
 }
 
+const reviewStanceLabels = { support: '支持', oppose: '反对', mixed: '有保留', unknown: '立场未识别' };
+function reviewStance(tradeoff) {
+  const stance = tradeoff?.stance;
+  return Object.hasOwn(reviewStanceLabels, stance) ? stance : 'unknown';
+}
+
+function summarizeProposalReview(feedback) {
+  const total = feedback.length;
+  if (!total) return { group: '暂无评审', label: '暂无评审意见' };
+  const counts = { support: 0, oppose: 0, mixed: 0, unknown: 0 };
+  for (const { tradeoff } of feedback) counts[reviewStance(tradeoff)] += 1;
+  const group = counts.support === total ? '支持意见一致'
+    : counts.oppose === total ? '反对意见一致'
+    : counts.unknown ? '评审待核对' : '分歧与保留意见';
+  const label = Object.entries(counts).filter(([, count]) => count > 0)
+    .map(([stance, count]) => count + '/' + total + ' ' + reviewStanceLabels[stance]).join(' · ');
+  return { group, label };
+}
+
+function renderBlindDecision() {
+  const panel = $('blindDecisionPanel');
+  const body = $('blindDecisionBody');
+  const round = state?.meeting?.blindProposal;
+  if (!panel || !body) return;
+  panel.hidden = !round?.reviewed;
+  if (!round?.reviewed) return;
+  const sameRound = panel.dataset.roundId === round.id;
+  if (!sameRound && round.id) {
+    panel.dataset.roundId = round.id;
+    panel.open = true;
+  }
+  const controls = sameRound ? body.querySelector('fieldset') : null;
+  const selected = [...(controls?.querySelectorAll('input:checked') ?? [])].map(box => box.value);
+  const earlierChoice = controls?.querySelector('select')?.value;
+  const earlierConstraint = controls?.querySelector('textarea')?.value;
+  const reported = round.decision;
+  const gates = state.meeting.tasks.flatMap(task => (task.hardChecks ?? []).map(check => {
+    const result = task.hardCheckResults?.find(item => item.path === check.path);
+    const status = { pass: '通过', fail: '失败', pending: '待核验' }[result?.status] || '待核验';
+    return el('li', null, task.title + ' · ' + check.path + ' · ' + status);
+  }));
+  const gateList = el('ul');
+  gateList.append(...gates);
+  body.replaceChildren(el('p', 'muted', $('blindScope').textContent),
+    el('h3', null, '硬底线校验结果'),
+    gates.length ? gateList : el('p', null, '本场尚未配置任务卡硬门禁。'));
+  const objections = round.reviews?.flatMap(({ member, rows }) =>
+    rows.flatMap(row => row.hardVeto.map(item => el('li', null, row.id + ' · ' + member + ' · ' + item.issue + ' · ' + item.evidence)))) ?? [];
+  if (objections.length) {
+    const items = el('ul');
+    items.append(...objections);
+    body.append(el('p', null, '评审提出的待核验问题'), items);
+  }
+  body.append(el('h3', null, '保留的分歧分支'), el('p', null, '请保留 2 至 3 个取舍不同的分支。原始提案留在会议记录中。'));
+  const choices = el('fieldset');
+  const groups = new Map(['分歧与保留意见', '评审待核对', '支持意见一致', '反对意见一致', '暂无评审']
+    .map(title => [title, el('section')]));
+  const choice = el('select');
+  choice.setAttribute('aria-label', '选定分支');
+  const placeholder = el('option', null, '选定一个分支');
+  placeholder.value = '';
+  choice.append(placeholder);
+  for (const candidate of round.candidates) {
+    const feedback = (round.reviews ?? []).flatMap(({ member, rows }) =>
+      rows.filter(review => review.id === candidate.id).map(review => ({ ...review, member })));
+    const { group, label: reviewLabel } = summarizeProposalReview(feedback);
+    const vetoRaised = feedback.some(review => review.hardVeto.length > 0);
+    const row = el('details');
+    const badge = vetoRaised ? ' · 有待核验问题' : '';
+    row.append(el('summary', null, candidate.id + ' · ' + reviewLabel + badge), el('p', 'branch-text', candidate.text));
+    for (const { member, tradeoff } of feedback) {
+      const stance = reviewStanceLabels[reviewStance(tradeoff)];
+      const text = [member + ' · ' + stance];
+      if (tradeoff?.benefit) text.push('收益：' + tradeoff.benefit);
+      if (tradeoff?.cost) text.push('代价：' + tradeoff.cost);
+      row.append(el('p', 'branch-text', text.join('\n')));
+    }
+    const label = el('label', null, '保留 ' + candidate.id + ' ');
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = candidate.id;
+    checkbox.checked = (reported?.branchIds ?? selected).includes(candidate.id);
+    checkbox.disabled = Boolean(reported);
+    label.append(checkbox);
+    const option = el('option', null, candidate.id);
+    option.value = candidate.id;
+    choice.append(option);
+    groups.get(group).append(label, row);
+  }
+  for (const [title, section] of groups) {
+    if (!section.childElementCount) continue;
+    section.prepend(el('h4', null, title));
+    choices.append(section);
+  }
+  body.append(choices, el('h3', null, '用户决策'));
+  if (reported) {
+    body.append(el('p', null, reported.selectedId ? '已选定 ' + reported.selectedId : '用户新增约束：' + reported.constraint));
+    return;
+  }
+  const constraint = el('textarea', 'branch-constraint');
+  constraint.setAttribute('aria-label', '新约束');
+  constraint.placeholder = '补充事实或约束后开启新盲轮';
+  constraint.maxLength = 800;
+  constraint.value = earlierConstraint ?? '';
+  choice.value = earlierChoice ?? '';
+  const choose = el('button', 'btn', '确认选定');
+  const reopen = el('button', 'btn', '带新约束再开一轮');
+  const status = el('p');
+  status.setAttribute('role', 'status');
+  async function decide(revised) {
+    choose.disabled = reopen.disabled = true;
+    try {
+      await api('/api/turn/blind-decision', { meetingId: state.meeting.id, roundId: round.id,
+        branchIds: [...choices.querySelectorAll('input:checked')].map(box => box.value),
+        selectedId: revised ? null : choice.value, constraint: revised ? constraint.value : '' });
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      choose.disabled = reopen.disabled = false;
+    }
+  }
+  choose.addEventListener('click', () => decide(false));
+  reopen.addEventListener('click', () => decide(true));
+  choices.append(choice, choose, constraint, reopen, status);
+}
+
 function applyFullState(nextState) {
   state = nextState;
   if (nextState?.paths) configureRendererPaths(nextState.paths);
   updateStatus(nextState);
   renderTaskCards();
+  renderBlindDecision();
   $('headerTopic').textContent = state.meeting?.topic || '未命名会议';
   $('meetingIdTag').textContent = state.meeting?.id || '';
   if ($('topicInput') && document.activeElement !== $('topicInput')) {
@@ -535,6 +762,8 @@ function updateStatus(st) {
   if (dot) dot.classList.toggle('busy', busy);
   if (text) text.textContent = st?.text || (busy ? `${st.currentSpeaker || '成员'} 思考中…` : '就绪');
   if ($('stopBtn')) $('stopBtn').disabled = !busy;
+  $('blindProposeBtn').disabled = busy;
+  $('blindReviewBtn').disabled = busy || !state?.meeting?.blindReviewAvailable;
 }
 
 function handleTurnEvent(ev) {
@@ -638,6 +867,18 @@ function connectSSE() {
     appendMessage(JSON.parse(e.data));
     refreshQuota();
   });
+  es.addEventListener('blind-reveal', (e) => {
+    const { messages, blindProposal, blindReviewAvailable } = JSON.parse(e.data);
+    state.meeting.blindReviewAvailable = blindReviewAvailable;
+    state.meeting.blindProposal = blindProposal;
+    for (const message of messages) appendMessage(message);
+    renderBlindDecision();
+    refreshQuota();
+  });
+  es.addEventListener('blind-decision', (e) => {
+    state.meeting.blindProposal = JSON.parse(e.data).blindProposal;
+    renderBlindDecision();
+  });
   es.addEventListener('turn-event', (e) => handleTurnEvent(JSON.parse(e.data)));
   es.addEventListener('notice', (e) => appendNotice(JSON.parse(e.data).text));
   es.addEventListener('error', (e) => {
@@ -648,6 +889,7 @@ function connectSSE() {
   es.addEventListener('config', (e) => {
     state = JSON.parse(e.data);
     renderTaskCards();
+    renderBlindDecision();
     renderMembers();
     scheduleProgressRefresh();
   });
@@ -795,6 +1037,18 @@ function bindUI() {
   });
 
   $('parallelBtn').addEventListener('click', () => api('/api/turn/parallel', {}).catch((e) => showToast(e.message)));
+  $('blindProposeBtn').addEventListener('click', async () => {
+    const input = $('msgInput');
+    const question = input.value;
+    try {
+      await api('/api/turn/blind', { stage: 'proposal', question });
+      if (input.value === question) input.value = '';
+    } catch (error) {
+      showToast(error.message);
+    }
+  });
+  $('blindReviewBtn').addEventListener('click', () =>
+    api('/api/turn/blind', { stage: 'review' }).catch(error => showToast(error.message)));
 
   $('autoBtn').addEventListener('click', () => {
     const val = $('stepsSelect').value;

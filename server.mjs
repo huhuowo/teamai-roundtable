@@ -14,7 +14,7 @@ import http from 'node:http';
 import { TaskReservations } from './task-reservations.mjs';
 import { prepareStaging, diffStaging, commitStaging } from './card-staging.mjs';
 import { inboxView, planDeliveries, projectInbox } from './task-inbox.mjs';
-import { applyTaskEvent, prepareTaskDelivery, taskDeliveryStatus, taskReviewFromResult, taskSubmissionFromResult, contextSnapshotDir } from './meeting-tasks.mjs';
+import { applyTaskEvent, prepareTaskDelivery, taskDeliveryStatus, taskReviewFromResult, taskSubmissionFromResult, contextSnapshotDir, verifyUserAction, evaluateHardChecks, assertHardChecksPassed, extractStructuredJson } from './meeting-tasks.mjs';
 import { saveContextSnapshot } from './context-snapshot.mjs';
 import { projectRoundtableGraph } from './roundtable-graph.mjs';
 import { projectProgress } from './progress-heartbeat.mjs';
@@ -29,9 +29,9 @@ import { getRoundtableAsset } from './roundtable-images.mjs';
 import { saveMaterial, listMaterials } from './materials.mjs';
 import { getQuotaSnapshot } from './quota.mjs';
 import { beginRoundtableTurn } from './turn-lifecycle.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { appendEvent, readEvents, recoveryPlan } from './eventlog.mjs';
-import { meetingMetadata, getRecoverableMeeting, restoreMeeting } from './meeting-recovery.mjs';
+import { meetingMetadata, describeRecovery, restoreMeeting } from './meeting-recovery.mjs';
 import { MEMBERS, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn } from './runners.mjs';
 import { CONFIG } from './config.mjs';
 
@@ -85,6 +85,7 @@ function createEmptyMeeting(topic = '', activeMembers = Object.keys(MEMBERS).fil
     memberSettings: merged,
     tasks: [],
     messages: [],
+    blindProposal: null,
     sessions: {},       // { [member]: sessionId }
     lastSeenIndex: {},  // { [member]: number }
     seenOwnIds: {},     // { [member]: Set<string> }
@@ -222,7 +223,7 @@ function meetingNotices() {
 }
 function checkStuckTurns() {
   if (!activeAborts.size || !meeting.persisted) return;
-  const activeTurnIds = [...activeAborts].map(turn => turn.turnId);
+  const activeTurnIds = [...activeAborts].map(turn => turn.turnId).filter(Boolean);
   for (const alert of stuckAlerts(readEvents(meeting.id, MEETING_DATA_ROOT), { now: Date.now(), activeTurnIds })) {
     const text = `${alert.member ?? '有成员'}疑似卡住：已 ${Math.round(alert.quietMs / 1000)} 秒没有新事件（最后在「${alert.step}」）。可以在侧栏看回合进度，必要时暂停。`;
     const ts = new Date().toISOString();
@@ -253,6 +254,8 @@ function getPublicState() {
       memberSettings: meeting.memberSettings,
       tasks: meeting.tasks,
       messages: meeting.messages,
+      blindReviewAvailable: Boolean(meeting.blindProposal && !meeting.blindProposal.reviewed),
+      blindProposal: meeting.blindProposal,
       notices: meetingNotices(),
       sessions: meeting.sessions,
       savedPath: meeting.savedPath,
@@ -406,6 +409,21 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
       meeting.pendingUserMsg = null;
     }
 
+    // 恢复后优先回答最新消息
+    // 条件：该席位自己有未结算回合 + 最新一条是用户消息 + 该消息是在恢复基线（resumedAtCount）之后新增的
+    // 注意：不能用「晚于回合开始时间」判断——停机前的插话也满足那个条件，会被误当新消息（agentB 2026-12-01 指出）
+    {
+      const lastMsg = snapshotMessages[snapshotMessages.length - 1];
+      const pendingTurns = meeting.recovery?.pendingTurns;
+      const mine = Array.isArray(pendingTurns) ? pendingTurns.filter(t => t.member === speaker) : [];
+      // 恢复时刻的消息条数基线：停机前插话虽然时间晚于回合开始，但不在基线之后新增，故不算新消息
+      const baseline = meeting.resumedAtCount;
+      const arrivedAfterResume = Number.isInteger(baseline) && snapshotMessages.length > baseline;
+      if (mine.length > 0 && lastMsg?.speaker === '用户' && arrivedAfterResume) {
+        prompt += '\n\n【恢复后优先】上一轮有未完成的任务。请优先回答用户最新这条消息；只有用户明确提出接着做旧任务（例如「接着列」「继续刚才那份」）时，才续做旧任务。';
+      }
+    }
+
     const result = await runMemberTurn({
       member: speaker,
       prompt,
@@ -509,6 +527,19 @@ async function freezeTaskContext(task) {
   return next;
 }
 
+function taskHardCheckResults(meetingId, card) {
+  if (!card?.hardChecks?.length) return [];
+  const staged = card.staging;
+  if (!staged?.manifestHash || !/^[a-f0-9-]{36}$/.test(staged.id)) return evaluateHardChecks(card);
+  const dir = path.join(MEETING_DATA_ROOT, '.meetings', meetingId, 'staging', staged.id);
+  try {
+    if (stagingManifestHash(dir) === staged.manifestHash) return evaluateHardChecks(card, diffStaging(dir));
+  } catch {
+    // 无法读取同一批暂存产物时，门禁保持待核验。
+  }
+  return evaluateHardChecks(card);
+}
+
 function stagingManifestHash(dir) {
   return createHash('sha256').update(fs.readFileSync(path.join(dir, 'manifest.json'))).digest('hex');
 }
@@ -556,7 +587,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
     appendEvent(meetingId, { type: 'inbox_ack', payload: { msgId: turnId, turnId } }, MEETING_DATA_ROOT);
     broadcastStatus({ startedAt: Date.now() });
     const instruction = role === 'executor'
-      ? '执行指定任务。仅可修改 workspaceRoot 下 writablePaths 列出的文件。列表为空时只读。完成后请仅回复 JSON 对象 {"status":"submitted","evidence":"实际完成的操作、测试结果和可核对的证据"}。没完成就回复 {"status":"incomplete","evidence":"当前进度和阻塞"}。不要使用 Markdown 围栏。'
+      ? '执行指定任务。仅可修改 workspaceRoot 下 writablePaths 列出的文件。列表为空时只读。完成后请仅回复 JSON 对象 {"status":"submitted","evidence":"实际完成的操作、测试结果和可核对的证据"}。需要用户操作且尚未修改暂存文件时，回复 {"status":"awaiting_user","userAction":{"instruction":"用户要做什么与完成标准"}}，如需核对公开 GitHub main，可在 userAction 加 "verification":{"kind":"github_main","owner":"账号","repo":"仓库","commit":"完整提交号"}。其他未完成情况回复 {"status":"incomplete","evidence":"当前进度和阻塞"}。不要使用 Markdown 围栏。'
       : '只读检查证据，按验收条件给出通过或退回判断。完成后请仅回复 JSON 对象 {"decision":"accept","reason":"核对通过的依据"} 或 {"decision":"return","reason":"退回原因与需补充项"}。不要使用 Markdown 围栏。';
     const modelDelivery = staging ? { ...delivery, workspaceRoot: staging.filesDir } : delivery;
     if (role === 'reviewer' && taskRecord.staging) {
@@ -569,12 +600,28 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
       signal: turn.signal, turnId: turn.turnId, onEvent: turn.capture,
     });
     const currentTask = meeting.tasks.find(card => card.id === taskId);
-    const submission = role === 'executor' ? taskSubmissionFromResult(currentTask, delivery, result.text) : null;
+    let submission = role === 'executor' ? taskSubmissionFromResult(currentTask, delivery, result.text) : null;
     if (submission && staging && !turn.signal.aborted) {
       if (stagingManifestHash(staging.dir) !== staging.manifestHash) throw new Error('暂存清单已改变');
-      submission.staging = { id: turnId, manifestHash: staging.manifestHash, changes: diffStaging(staging.dir).filter(change => change.kind !== 'unchanged') };
+      const inspected = diffStaging(staging.dir);
+      const changes = inspected.filter(change => change.kind !== 'unchanged');
+      if (submission.action === 'submit') {
+        submission.staging = { id: turnId, manifestHash: staging.manifestHash, changes };
+        if (currentTask.hardChecks?.length) submission.hardCheckResults = evaluateHardChecks(currentTask, inspected);
+      } else if (changes.length) {
+        throw new Error('暂存区有未提交改动，无法进入等待用户状态');
+      }
     }
     const reviewDecision = role === 'reviewer' ? taskReviewFromResult(currentTask, delivery, result.text) : null;
+    if (reviewDecision?.action === 'accept' && currentTask.hardChecks?.length) {
+      reviewDecision.hardCheckResults = taskHardCheckResults(meetingId, currentTask);
+      try {
+        assertHardChecksPassed(currentTask, reviewDecision.hardCheckResults);
+      } catch (error) {
+        reviewDecision.action = 'return';
+        reviewDecision.reason = error.message;
+      }
+    }
     const taskTransition = submission || reviewDecision;
     const nextTask = taskTransition ? applyTaskEvent(currentTask, taskTransition, meeting.activeMembers) : null;
     const extraPayload = {
@@ -585,7 +632,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
     if (turn.settle('final', { task, text: result.text, usage: result.usage ?? null, ...extraPayload }) && nextTask) {
       meeting.tasks = meeting.tasks.map(card => card === currentTask ? nextTask : card);
       meeting.dirty = true;
-      if (submission && nextTask.autoReview) nextReview = nextTask;
+      if (submission?.action === 'submit' && nextTask.autoReview) nextReview = nextTask;
       broadcast('config', getPublicState());
     }
   } catch (error) {
@@ -610,6 +657,53 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
   }
 }
 
+async function dispatchTask({ meetingId, taskId, retry }) {
+  let task = meeting.tasks.find(item => item.id === taskId);
+  if (meetingId !== meeting.id || !task || (meeting.recovery && !meeting.recovery.chainOk)) {
+    return { status: 409, body: { error: '当前不能派发这张任务卡' } };
+  }
+  let delivery;
+  try {
+    task = await freezeTaskContext(task);
+    delivery = await prepareTaskDelivery(task, {
+      meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId,
+      workspaceRoot: MEMBERS[task.assignment.executor]?.workspace ?? null,
+    });
+  } catch (error) {
+    return { status: 409, body: { error: error.message } };
+  }
+  if (meeting.id !== meetingId || !meeting.tasks.includes(task) || !delivery ||
+      !meeting.activeMembers.includes(delivery.recipient) || !MEMBERS[delivery.recipient]?.available) {
+    return { status: 409, body: { error: '任务、成员或会议状态已变化，请刷新' } };
+  }
+  const { state: dispatchState, writeActivityObserved, turnId } = taskDeliveryStatus(readEvents(meetingId, MEETING_DATA_ROOT), delivery);
+  if (dispatchState !== 'undispatched' && !(dispatchState === 'start_failed' && retry === true)) {
+    const reasons = {
+      completed: '本次派发已完成',
+      unconfirmed: writeActivityObserved
+        ? '请先核对任务文件和执行结果。日志记录了写入或编辑工具调用。'
+        : '请先核对任务文件和执行结果。终端命令等操作可能已经改动文件。',
+      start_failed: '确认进程未启动，可手动重试一次',
+      retry_exhausted: '启动重试已用完',
+    };
+    return { status: 409, body: { error: reasons[dispatchState], dispatchState, writeActivityObserved, turnId } };
+  }
+
+  if (isTaskQueued(task)) return { status: 409, body: { error: '任务已经排队' } };
+  try {
+    const claim = reservations.reserve(delivery);
+    if (claim.conflict === 'file' || claim.conflict === 'card') {
+      return { status: 409, body: { error: '声明的写入文件或任务卡已经被占用' } };
+    }
+    claim.release?.();
+  } catch (error) {
+    return { status: 409, body: { error: error.message } };
+  }
+  const nextTurnId = randomUUID();
+  enqueueTask(delivery, task, nextTurnId);
+  return { status: 202, body: { ok: true, recipient: delivery.recipient, role: delivery.role, turnId: nextTurnId } };
+}
+
 async function dispatchAutomaticReview(meetingId, card, generation) {
   const ready = () => !busy && meeting.id === meetingId && generation === stoppedGeneration &&
     meeting.tasks.includes(card) && (!meeting.recovery || meeting.recovery.chainOk) &&
@@ -621,6 +715,117 @@ async function dispatchAutomaticReview(meetingId, card, generation) {
   if (!ready() || delivery?.role !== 'reviewer') return;
   const { state } = taskDeliveryStatus(readEvents(meetingId, MEETING_DATA_ROOT), delivery);
   if (state === 'undispatched') enqueueTask(delivery, card, randomUUID());
+}
+
+function parseBlindReview(text, candidates) {
+  const result = extractStructuredJson(text, 18000);
+  if (!Array.isArray(result?.reviews) || result.reviews.length !== candidates.length) return null;
+  const byId = new Map(result.reviews.map(row => [row?.id, row]));
+  const clean = value => typeof value === 'string' && value.trim() && value.length <= 1000 ? value.trim() : null;
+  const reviews = candidates.map(({ id }) => {
+    const row = byId.get(id);
+    const tradeoff = row?.tradeoff;
+    const benefit = clean(tradeoff?.benefit);
+    const cost = clean(tradeoff?.cost);
+    if (!Array.isArray(row?.hardVeto) || row.hardVeto.length > 3 || !benefit || !cost ||
+        !['support', 'oppose', 'mixed'].includes(tradeoff.stance)) return null;
+    const hardVeto = row.hardVeto.map(item => {
+      const issue = clean(item?.issue);
+      const evidence = clean(item?.evidence);
+      return issue && evidence ? { issue, evidence } : null;
+    });
+    return hardVeto.includes(null) ? null : { id, hardVeto, tradeoff: { benefit, cost, stance: tradeoff.stance } };
+  });
+  return reviews.includes(null) ? null : reviews;
+}
+
+async function executeBlindRound(stage, question, parentRoundId = null) {
+  const current = meeting;
+  const targets = current.activeMembers.filter(member => MEMBERS[member]?.available);
+  if (targets.length < 2) throw new Error('盲轮至少需要两位可用成员');
+  const proposal = current.blindProposal;
+  if (stage === 'review' && !proposal) throw new Error('本场还没有已经亮牌的提案');
+  persistMeeting();
+  busy = true;
+  currentMode = 'blind';
+  activeSpeakers = [...targets];
+  currentSpeaker = '盲轮作答中';
+  const controller = new AbortController();
+  const run = { cancel: reason => controller.abort(reason) };
+  activeAborts.add(run);
+  broadcastStatus({ startedAt: Date.now() });
+  const prompt = stage === 'proposal' ? [
+    '独立提案。仅依据下面的议题作答。不查阅会议历史、其他成员会话或草稿。',
+    '写出明确立场、关键假设、一个可能推翻本方案的证据，以及最大代价。允许从不同前提出发。不要写成员名或模型名。',
+    JSON.stringify({ question }),
+  ].join('\n\n') : [
+    '独立盲评。只看给定议题与匿名提案。不查阅其他评审、会议历史或提案作者。',
+    '每个候选编号恰好评一次。逐案区分待核验硬伤与软取舍。禁止给总分、推荐排名或折中合并。',
+    '只输出 JSON：{"reviews":[{"id":"P1","hardVeto":[{"issue":"可核验的硬伤","evidence":"证据或可独立复现的方法"}],"tradeoff":{"benefit":"最关键收益","cost":"最关键代价","stance":"support、oppose 或 mixed 三选一"}}]}。无硬伤报告则 hardVeto 填空数组。',
+    JSON.stringify({ question: proposal.question, candidates: proposal.candidates }),
+  ].join('\n\n');
+  let submitted = 0;
+  try {
+    const outcomes = await Promise.allSettled(targets.map(async member => {
+      const settings = current.memberSettings[member] || {};
+      const result = await runMemberTurn({ member, prompt, sessionId: null,
+        model: settings.model, effort: settings.effort, signal: controller.signal });
+      const text = result.text?.trim();
+      if (!text || text.length > 18000) throw new Error('答卷无效');
+      const review = stage === 'review' ? parseBlindReview(text, proposal.candidates) : null;
+      if (stage === 'review' && !review) throw new Error('盲评格式无效');
+      if (!controller.signal.aborted) {
+        submitted += 1;
+        broadcastStatus({ text: '盲轮已交卷 ' + submitted + '/' + targets.length + '，待统一亮牌' });
+      }
+      return { member, result, text, review };
+    }));
+    if (controller.signal.aborted || meeting !== current) return;
+    if (outcomes.some(item => item.status !== 'fulfilled')) {
+      broadcast('notice', { text: '盲轮未收齐有效答卷，本轮内容未公开。' });
+      return;
+    }
+    const answers = outcomes.map(item => item.value);
+    if (stage === 'proposal') {
+      for (let i = answers.length - 1; i > 0; i -= 1) {
+        const j = randomInt(i + 1);
+        [answers[i], answers[j]] = [answers[j], answers[i]];
+      }
+    }
+    const blindProposal = stage === 'proposal' ? {
+      id: randomUUID(), parentRoundId, question, reviewed: false, decision: null,
+      candidates: answers.map(({ text }, i) => ({ id: 'P' + (i + 1), text })),
+    } : null;
+    const stageLabel = stage === 'proposal' ? '盲答' : '盲评';
+    const stanceLabel = { support: '支持', oppose: '反对', mixed: '有保留' };
+    const reviews = stage === 'review' ? answers.map(({ member, review }) => ({ member, rows: review })) : null;
+    const messages = answers.map(({ member, result, text, review }, i) => ({
+      id: randomUUID(), speaker: member,
+      text: review ? review.map(({ id, hardVeto, tradeoff }) =>
+        [id + ' · ' + stanceLabel[tradeoff.stance], '收益：' + tradeoff.benefit, '代价：' + tradeoff.cost,
+          ...hardVeto.map(item => '待核验硬伤：' + item.issue + '（证据或核验方法：' + item.evidence + '）')].join('\n')).join('\n\n') : text,
+      mode: 'blind', ts: new Date().toISOString(),
+      sourceType: stage === 'proposal' ? stageLabel + ' P' + (i + 1) : stageLabel,
+      model: result.model ?? null, modelReported: result.modelReported ?? null, usage: result.usage ?? null,
+    }));
+    appendEvent(current.id, { type: 'blind_reveal', payload: { stage,
+      roundId: blindProposal?.id ?? proposal?.id ?? null, question: stage === 'proposal' ? question : proposal.question,
+      blindProposal, reviews, messages } }, MEETING_DATA_ROOT);
+    current.blindProposal = blindProposal ?? { ...proposal, reviewed: true, reviews };
+    current.messages.push(...messages);
+    current.turnSeq += messages.length;
+    current.dirty = true;
+    broadcast('blind-reveal', { messages, blindProposal: current.blindProposal,
+      blindReviewAvailable: !current.blindProposal.reviewed });
+  } finally {
+    activeAborts.delete(run);
+    busy = false;
+    currentMode = null;
+    currentSpeaker = null;
+    activeSpeakers = [];
+    broadcastStatus();
+    queueMicrotask(pumpTaskInbox);
+  }
 }
 
 async function executeParallelRound(requestedMembers = null) {
@@ -863,7 +1068,7 @@ function endMeeting(reason = 'user-ended') {
     minutesText: fs.readFileSync(savedPath, 'utf8'),
   };
   meeting.ended = ended;
-  appendEvent(meeting.id, { type: 'meeting_end', payload: { ended } }, MEETING_DATA_ROOT);
+  appendEvent(meeting.id, { type: 'meeting_end', payload: { ended, reason: 'user-ended' } }, MEETING_DATA_ROOT);
   broadcast('meeting_ended', ended);
   broadcast('config', getPublicState());
   return ended;
@@ -963,7 +1168,7 @@ const server = http.createServer(async (req, res) => {
           return role ? [{ taskId: task.id, role }] : [];
         }),
       ]));
-      const activeTurnIds = [...activeAborts].map(turn => turn.turnId);
+      const activeTurnIds = [...activeAborts].map(turn => turn.turnId).filter(Boolean);
       const nodes = projectRoundtableGraph({ members: MEMBERS, events, activeTurnIds, responsibilities })
         .map(({ threadId, ...node }) => node);
       return sendJson(res, 200, { meetingId: meeting.id, nodes, progress: projectProgress(events, nodes, Date.now(), meeting.tasks),
@@ -1038,7 +1243,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/meeting/recovery') {
-      return sendJson(res, 200, { recoverable: meeting.persisted ? null : getRecoverableMeeting(MEETING_DATA_ROOT) });
+      // reason 区分空返回的含义：meeting-in-progress（本场占着）/ no-candidates / all-ended / found
+      if (meeting.persisted) {
+        return sendJson(res, 200, { recoverable: null, reason: 'meeting-in-progress', scanned: null });
+      }
+      const described = describeRecovery(MEETING_DATA_ROOT);
+      return sendJson(res, 200, {
+        recoverable: described.meeting,
+        reason: described.reason,
+        scanned: described.scanned,
+        ended: described.ended ?? null,
+        unreadable: described.unreadable ?? null,
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/meeting/recover') {
@@ -1050,6 +1266,7 @@ const server = http.createServer(async (req, res) => {
       const restored = restoreMeeting(meetingId, MEETING_DATA_ROOT, createEmptyMeeting());
       if (!restored) return sendJson(res, 404, { error: '没有可恢复的会议' });
       meeting = restored;
+      meeting.resumedAtCount = meeting.messages.length;
       if (meeting.recovery.chainOk) {
         const events = readEvents(meetingId, MEETING_DATA_ROOT);
         const starts = new Set(events.filter(event => event.type === 'turn_start' && event.payload?.task?.inboxId).map(event => event.turnId));
@@ -1088,7 +1305,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/meeting/new') {
       if (taskStatus().busy || inboxTickets.size) return sendJson(res, 409, { error: '当前仍有回合或排队任务，请先暂停' });
       const body = await readJsonBody(req);
-      if (meeting.persisted && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end' }, MEETING_DATA_ROOT);
+      if (meeting.persisted && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end', payload: { reason: 'new-meeting' } }, MEETING_DATA_ROOT);
       meeting = createEmptyMeeting(
         body.topic,
         body.activeMembers || meeting.activeMembers,
@@ -1101,50 +1318,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/dispatch') {
       const { meetingId, taskId, retry } = await readJsonBody(req);
-      let task = meeting.tasks.find(item => item.id === taskId);
-      if (meetingId !== meeting.id || !task || (meeting.recovery && !meeting.recovery.chainOk)) {
-        return sendJson(res, 409, { error: '当前不能派发这张任务卡' });
-      }
-      let delivery;
-      try {
-        task = await freezeTaskContext(task);
-        delivery = await prepareTaskDelivery(task, {
-          meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId,
-          workspaceRoot: MEMBERS[task.assignment.executor]?.workspace ?? null,
-        });
-      } catch (error) {
-        return sendJson(res, 409, { error: error.message });
-      }
-      if (meeting.id !== meetingId || !meeting.tasks.includes(task) || !delivery ||
-          !meeting.activeMembers.includes(delivery.recipient) || !MEMBERS[delivery.recipient]?.available) {
-        return sendJson(res, 409, { error: '任务、成员或会议状态已变化，请刷新' });
-      }
-      const { state: dispatchState, writeActivityObserved, turnId } = taskDeliveryStatus(readEvents(meetingId, MEETING_DATA_ROOT), delivery);
-      if (dispatchState !== 'undispatched' && !(dispatchState === 'start_failed' && retry === true)) {
-        const reasons = {
-          completed: '本次派发已完成',
-          unconfirmed: writeActivityObserved
-            ? '请先核对任务文件和执行结果。日志记录了写入或编辑工具调用。'
-            : '请先核对任务文件和执行结果。终端命令等操作可能已经改动文件。',
-          start_failed: '确认进程未启动，可手动重试一次',
-          retry_exhausted: '启动重试已用完',
-        };
-        return sendJson(res, 409, { error: reasons[dispatchState], dispatchState, writeActivityObserved, turnId });
-      }
-
-      if (isTaskQueued(task)) return sendJson(res, 409, { error: '任务已经排队' });
-      try {
-        const claim = reservations.reserve(delivery);
-        if (claim.conflict === 'file' || claim.conflict === 'card') {
-          return sendJson(res, 409, { error: '声明的写入文件或任务卡已经被占用' });
-        }
-        claim.release?.();
-      } catch (error) {
-        return sendJson(res, 409, { error: error.message });
-      }
-      const nextTurnId = randomUUID();
-      enqueueTask(delivery, task, nextTurnId);
-      return sendJson(res, 202, { ok: true, recipient: delivery.recipient, role: delivery.role, turnId: nextTurnId });
+      const { status, body } = await dispatchTask({ meetingId, taskId, retry });
+      return sendJson(res, status, body);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/writeback') {
@@ -1179,6 +1354,11 @@ const server = http.createServer(async (req, res) => {
           const reason = '暂存清单或工作区已改变';
           return sendJson(res, 409, { error: reason, task: update('writeback_conflict', { reason }) });
         }
+        try {
+          assertHardChecksPassed(card, taskHardCheckResults(meetingId, card));
+        } catch (error) {
+          return sendJson(res, 409, { error: error.message, task: update('writeback_conflict', { reason: error.message }) });
+        }
         // 先保留写回意图。重启看到这条记录时，不自动重试可能已部分完成的写回。
         update('writeback_unconfirmed', { reason: '写回已发起，完成情况待核对' });
         let result;
@@ -1197,8 +1377,44 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/user-action') {
+      const { meetingId, taskId, revision, action, details } = await readJsonBody(req);
+      const card = meeting.tasks.find(task => task.id === taskId);
+      const current = () => meeting.id === meetingId && meeting.tasks.includes(card) &&
+        card?.status === 'awaiting_user' && card.revision === revision &&
+        (!meeting.recovery || meeting.recovery.chainOk) && !meeting.ended;
+      if (!current() || !['confirm', 'problem'].includes(action)) {
+        return sendJson(res, 409, { error: '该待办已变化，请刷新核对' });
+      }
+      const message = typeof details === 'string' ? details.trim().slice(0, 1500) : '';
+      if (action === 'problem' && !message) return sendJson(res, 400, { error: '请填写遇到的问题' });
+      const result = action === 'confirm' ? await verifyUserAction(card.userAction.verification)
+        : { state: 'problem', message };
+      if (!current()) return sendJson(res, 409, { error: '该待办已变化，请刷新核对' });
+      const next = applyTaskEvent(card, { action: 'user_action_result', revision, result }, meeting.activeMembers);
+      const tasks = meeting.tasks.map(task => task === card ? next : task);
+      appendEvent(meetingId, { type: 'meeting_config', payload: { ...meetingMetadata(meeting), tasks } }, MEETING_DATA_ROOT);
+      meeting.tasks = tasks;
+      meeting.dirty = true;
+      broadcast('config', getPublicState());
+      let continuation = null;
+      if (next.status === 'assigned') {
+        try {
+          const dispatched = await dispatchTask({ meetingId, taskId });
+          continuation = dispatched.status === 202 ? { queued: true, turnId: dispatched.body.turnId }
+            : { queued: false, error: dispatched.body.error };
+        } catch (error) {
+          continuation = { queued: false, error: error.message };
+        }
+      }
+      return sendJson(res, 200, { task: next, continuation });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/meeting/tasks') {
       const body = await readJsonBody(req);
+      if (body.action === 'await_user' || body.action === 'user_action_result') {
+        return sendJson(res, 400, { error: '请使用任务回合或用户待办入口' });
+      }
       if (body.meetingId !== meeting.id) return sendJson(res, 409, { error: '会议已切换，请刷新' });
       if (meeting.recovery && !meeting.recovery.chainOk) {
         return sendJson(res, 409, { error: '恢复记录已断链，当前会议只读' });
@@ -1206,6 +1422,10 @@ const server = http.createServer(async (req, res) => {
       const task = meeting.tasks.find(item => item.id === body.id);
       const event = body.action === 'create' ? { ...body, id: randomUUID() } : { ...body };
       delete event.staging;
+      delete event.hardCheckResults;
+      if (event.action === 'accept' && task?.hardChecks?.length) {
+        event.hardCheckResults = taskHardCheckResults(meeting.id, task);
+      }
       delete event.context; delete event.contextHistory; // 快照引用只能由服务端冻结
       let next;
       try {
@@ -1328,6 +1548,52 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 202, { ok: true, speaker: chosen });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/turn/blind-decision') {
+      const { meetingId, roundId, branchIds, selectedId, constraint } = await readJsonBody(req);
+      const round = meeting.blindProposal;
+      if (meetingId !== meeting.id || !round?.id || round.id !== roundId || !round.reviewed || round.decision ||
+          meeting.ended || taskStatus().busy || (meeting.recovery && !meeting.recovery.chainOk)) {
+        return sendJson(res, 409, { error: '当前评审已变化或尚未结束，请刷新后再操作。' });
+      }
+      const ids = new Set(round.candidates.map(candidate => candidate.id));
+      const shortlist = Array.isArray(branchIds) ? [...new Set(branchIds)] : [];
+      const revised = typeof constraint === 'string' ? constraint.trim() : '';
+      if (shortlist.length < 2 || shortlist.length > 3 || shortlist.some(id => !ids.has(id)) ||
+          Boolean(selectedId) === Boolean(revised) || (selectedId && !shortlist.includes(selectedId)) ||
+          revised.length > 800 || (revised && round.question.length + revised.length > 3950)) {
+        return sendJson(res, 400, { error: '请保留 2 至 3 个不同分支，再选定其中一支或填写新约束。' });
+      }
+      if (revised && meeting.activeMembers.filter(member => MEMBERS[member]?.available).length < 2) {
+        return sendJson(res, 409, { error: '重新盲答至少需要两位可用成员。' });
+      }
+      const decision = { branchIds: shortlist, selectedId: selectedId || null, constraint: revised || null };
+      appendEvent(meeting.id, { type: 'blind_decision', payload: { roundId, decision } }, MEETING_DATA_ROOT);
+      meeting.blindProposal = { ...round, decision };
+      meeting.dirty = true;
+      broadcast('blind-decision', { blindProposal: meeting.blindProposal });
+      if (revised) {
+        executeBlindRound('proposal', round.question + '\n\n用户新增约束：' + revised, roundId)
+          .catch(() => broadcast('error', { speaker: '系统', message: '新盲轮未完成，原分支与约束仍保存在会议中。' }));
+      }
+      return sendJson(res, 200, { decision });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/turn/blind') {
+      const { stage, question } = await readJsonBody(req);
+      if (!['proposal', 'review'].includes(stage) || (stage === 'proposal' &&
+          (typeof question !== 'string' || !question.trim() || question.length > 4000))) {
+        return sendJson(res, 400, { error: '盲答需要填写不超过 4000 字的议题' });
+      }
+      if (taskStatus().busy || meeting.ended || (meeting.recovery && !meeting.recovery.chainOk) ||
+          meeting.activeMembers.filter(member => MEMBERS[member]?.available).length < 2 ||
+          (stage === 'review' && (!meeting.blindProposal || meeting.blindProposal.reviewed))) {
+        return sendJson(res, 409, { error: '当前无法开始盲轮，请检查会议状态、成员及已亮牌的提案' });
+      }
+      executeBlindRound(stage, stage === 'proposal' ? question.trim() : null)
+        .catch(() => broadcast('error', { speaker: '系统', message: '盲轮未完成，未公开答卷。' }));
+      return sendJson(res, 202, { ok: true });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/turn/parallel') {
       if (taskStatus().busy) return sendJson(res, 409, { error: '当前已有讨论正在进行中' });
       const body = await readJsonBody(req);
@@ -1366,9 +1632,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/shutdown') {
-      if (meeting.persisted && !meeting.ended && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end' }, MEETING_DATA_ROOT);
-      sendJson(res, 200, { ok: true });
-      gracefulShutdown('manual-shutdown');
+      // 升级停机：keepRecoverable=1 表示「进程要换，这场会还要留着」，不写 meeting_end。
+      // 空闲检查紧贴停机处，避免脚本查完空闲后用户又发一句被截断。
+      const keepRecoverable = url.searchParams.get('keepRecoverable') === '1';
+      if (keepRecoverable && (taskStatus().busy || inboxTickets.size > 0)) {
+        return sendJson(res, 409, { error: '当前仍有回合在跑或任务排队，拒绝保留会话停机', busy: taskStatus(), queued: inboxTickets.size });
+      }
+      if (!keepRecoverable && meeting.persisted && !meeting.ended && !meeting.recovery?.brokenAt) appendEvent(meeting.id, { type: 'meeting_end', payload: { reason: 'shutdown' } }, MEETING_DATA_ROOT);
+      sendJson(res, 200, { ok: true, keepRecoverable });
+      gracefulShutdown(keepRecoverable ? 'upgrade-keep-recoverable' : 'manual-shutdown');
       return;
     }
 

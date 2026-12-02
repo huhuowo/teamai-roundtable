@@ -8,25 +8,51 @@ export function meetingMetadata(meeting) {
   return { id, createdAt, week, automaticTopic, topic, memberOrder, activeMembers, memberSettings };
 }
 
-export function getRecoverableMeeting(root) {
+// 为什么用三态：空返回同时表示「没有候选」和「候选都散会了」，
+// 这两件事的下一步动作完全不同。2026-12-01 agentD按agentA建议加 reason。
+export function describeRecovery(root) {
   const folder = path.join(root, '.meetings');
-  if (!fs.existsSync(folder)) return null;
+  if (!fs.existsSync(folder)) return { meeting: null, reason: 'no-candidates', scanned: 0 };
   const candidates = [];
   for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
     if (!entry.isDirectory() || !/^[\w-]{1,80}$/u.test(entry.name)) continue;
     const stat = fs.statSync(eventsPath(entry.name, root), { throwIfNoEntry: false });
     if (stat?.isFile()) candidates.push({ id: entry.name, lastWrite: stat.mtimeMs });
   }
+  if (!candidates.length) return { meeting: null, reason: 'no-candidates', scanned: 0 };
   candidates.sort((a, b) => b.lastWrite - a.lastWrite);
+  let ended = 0;
+  let unreadable = 0;
   for (const { id } of candidates) {
-    const plan = recoveryPlan(id, root);
-    const events = readEvents(id, root).slice(0, plan.replayCount);
-    const startup = events.find(event => event.type === 'meeting_start');
-    if (startup && !events.some(event => event.type === 'meeting_end')) {
-      return { id, topic: startup.payload.topic, ...plan };
+    let events;
+    try {
+      const plan = recoveryPlan(id, root);
+      events = readEvents(id, root).slice(0, plan.replayCount);
+    } catch {
+      unreadable += 1;
+      continue;
     }
+    const startup = events.find(event => event.type === 'meeting_start');
+    // 有日志但读不到 meeting_start：无法判定，不等于已散会（agentB 2026-12-01 指出）
+    if (!startup) {
+      unreadable += 1;
+      continue;
+    }
+    if (events.some(event => event.type === 'meeting_end')) {
+      ended += 1;
+      continue;
+    }
+    return { meeting: { id, topic: startup.payload.topic, ...(recoveryPlan(id, root)) }, reason: 'found', scanned: candidates.length };
   }
-  return null;
+  // 只要有一场读不出结论，就不敢说「全都散了」
+  if (unreadable > 0) {
+    return { meeting: null, reason: 'unknown', scanned: candidates.length, ended, unreadable };
+  }
+  return { meeting: null, reason: 'all-ended', scanned: candidates.length, ended, unreadable };
+}
+
+export function getRecoverableMeeting(root) {
+  return describeRecovery(root).meeting;
 }
 
 export function restoreMeeting(id, root, emptyMeeting) {
@@ -48,6 +74,19 @@ export function restoreMeeting(id, root, emptyMeeting) {
         state.messages.push(topicNotice);
         state.turnSeq += 1;
       }
+    }
+    if (event.type === 'blind_reveal') {
+      if (event.payload.blindProposal) state.blindProposal = event.payload.blindProposal;
+      if (event.payload.stage === 'review' && state.blindProposal &&
+          (!event.payload.roundId || state.blindProposal.id === event.payload.roundId)) {
+        state.blindProposal = { ...state.blindProposal, reviewed: true, reviews: event.payload.reviews ?? null };
+      }
+      state.messages.push(...event.payload.messages);
+      state.turnSeq += event.payload.messages.length;
+      continue;
+    }
+    if (event.type === 'blind_decision' && state.blindProposal?.id === event.payload.roundId) {
+      state.blindProposal = { ...state.blindProposal, decision: event.payload.decision };
     }
     if (event.type === 'session' && event.payload.sessionId) {
       state.sessions[event.member] = event.payload.sessionId;

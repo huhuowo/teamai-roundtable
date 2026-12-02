@@ -20,7 +20,8 @@ import { INBOX_EVENT_TYPES } from './task-inbox.mjs';
 
 export const CHAIN_EVENT_TYPES = Object.freeze([
   ...INBOX_EVENT_TYPES,
-  'session', 'turn_start', 'final', 'error', 'interrupt', 'note', 'tool_start', 'tool_end', 'meeting_start', 'meeting_config', 'user_message', 'meeting_end',
+  'claim_verification_requested', 'claim_verification_completed',
+  'session', 'turn_start', 'final', 'error', 'interrupt', 'note', 'tool_start', 'tool_end', 'meeting_start', 'meeting_config', 'user_message', 'meeting_end', 'blind_reveal', 'blind_decision',
 ]);
 
 // v3.1：默认根 = 代码所在目录（正式部署时即圆桌目录），不再写死盘符

@@ -17,6 +17,29 @@
   --shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
 }
 
+.task-action-dialog {
+  position: fixed;
+  inset: auto 20px 20px auto;
+  margin: 0;
+  width: min(440px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  z-index: 30;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 32px #0f172a30;
+}
+.task-action-dialog h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.task-action-dialog p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-action-dialog textarea { width: 100%; min-height: 64px; margin-bottom: 12px; }
+.task-action-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.branch-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.branch-constraint { display: block; width: 100%; margin: 8px 0; }
+
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--text); background: var(--bg); }
 body { display: flex; overflow: hidden; }
@@ -68,6 +91,15 @@ body { display: flex; overflow: hidden; }
 .aside-footer { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
 .btn-row { display: flex; gap: 8px; align-items: center; }
 .btn-row.wrap { flex-wrap: wrap; }
+.same-topic { min-width: 0; max-width: 100%; }
+.same-topic > summary { display: list-item; cursor: pointer; }
+.same-topic-panel { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; align-items: start; padding: 8px 0; }
+.same-topic-panel > #blindScope { grid-column: 1 / -1; }
+@media (max-width: 600px) {
+  .same-topic-panel { grid-template-columns: minmax(0, 1fr); }
+  .same-topic-panel > .btn { justify-self: start; }
+  .same-topic-panel > small { overflow-wrap: anywhere; }
+}
 .btn {
   font: inherit; font-size: 13px; font-weight: 500; padding: 7px 12px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; transition: all 0.15s;
@@ -188,3 +220,17 @@ body { display: flex; overflow: hidden; }
   font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 .ended-minutes.hidden { display: none; }
+
+/* Keep meeting controls available without squeezing the chat on narrow windows. */
+@media (max-width: 600px) {
+  body { flex-direction: column; }
+  .sidebar {
+    flex: 0 0 auto; width: 100%; min-width: 0; max-height: 32vh;
+    border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .stage { width: 100%; min-height: 0; }
+  .chat-stream { min-height: 0; padding-inline: 12px; }
+  .topbar, .composer { padding-inline: 12px; }
+  .composer-row textarea, .member-controls select { min-width: 0; }
+  .recovery-banner { flex-wrap: wrap; margin-inline: 12px; }
+}
