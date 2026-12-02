@@ -46,7 +46,7 @@ button:disabled { opacity: .6; }
 <p id="status" role="status"></p><section id="rooms" aria-label="圆桌列表"></section>
 <details id="archive" hidden><summary>收起的旧桌</summary><div id="oldRooms"></div></details>
 <section id="history" hidden><div class="history-header"><h2 id="historyTitle" tabindex="-1">历史会议</h2><button id="hideHistory">收起</button></div>
-<input id="search" type="search" aria-label="搜索历史会议" placeholder="搜索议题、末句或会议编号"><div id="records"></div></section>
+<input id="search" type="search" aria-label="搜索历史会议" placeholder="搜索议题、末句或会议编号"><p><small>拍板仅统计按钮确认。聊天里直接说出的选择不会自动计入。</small></p><div id="records"></div></section>
 </main><script type="module">
 const $ = id => document.getElementById(id);
 const status = $('status');
@@ -87,8 +87,10 @@ function showHistory() {
     if (record.error) { row.append(element('p',record.error)); return row; }
     row.append(element('p',record.last || '尚无发言'));
     const metrics = record.metrics;
-    if (metrics?.blindRounds) row.append(element('small','已明确选案 ' + metrics.selectedRounds + ' / 已亮牌盲案轮 ' + metrics.blindRounds));
-    if (metrics?.confirmedMessages) row.append(element('small',' · 已确认发言 ' + metrics.confirmedMessages + ' 条'));
+    if (metrics && (metrics.reworks || metrics.blindRounds || metrics.confirmedMessages)) {
+      row.append(element('small', '返工 ' + (metrics.reworks ?? 0) + ' 次 · 盲案选定 ' +
+        metrics.selectedRounds + '/' + metrics.blindRounds + ' 轮 · 确认发言 ' + metrics.confirmedMessages + ' 条'));
+    }
     const query = new URLSearchParams({room:historyRoom,id:record.id});
     const read = element('a','看原文');
     read.href = '/transcript?' + query; read.target = '_blank'; read.rel='noopener';

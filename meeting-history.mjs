@@ -12,7 +12,17 @@ export function historyRecord(root, id) {
   const meta = { ...start.payload };
   const messages = [];
   const blindRounds = new Set(), selectedRounds = new Set(), confirmedMessages = new Set();
+  const returns = new Set();
   for (const { type, payload } of events) {
+    const decision = payload.reviewDecision;
+    if (type === 'final' && decision?.action === 'return') {
+      returns.add(JSON.stringify([decision.id, decision.revision + 1]));
+    }
+    if (type === 'meeting_config') {
+      for (const card of payload.tasks ?? []) {
+        if (card.status === 'returned') returns.add(JSON.stringify([card.id, card.dispatchId ?? card.revision]));
+      }
+    }
     if (type === 'blind_reveal' && payload.stage === 'proposal' && payload.roundId) blindRounds.add(payload.roundId);
     if (type === 'blind_decision' && payload.decision?.selectedId) selectedRounds.add(payload.roundId);
     if (type === 'decision_confirmed') confirmedMessages.add(payload.messageId);
@@ -21,7 +31,7 @@ export function historyRecord(root, id) {
     if (type === 'meeting_config' && payload.topicNotice) messages.push(payload.topicNotice);
     if (type === 'blind_reveal' || type === 'history_import') messages.push(...payload.messages);
   }
-  return { id, topic: meta.topic, createdAt: meta.createdAt || start.ts, meta, messages, metrics: { blindRounds:blindRounds.size, selectedRounds:selectedRounds.size, confirmedMessages:confirmedMessages.size } };
+  return { id, topic: meta.topic, createdAt: meta.createdAt || start.ts, meta, messages, metrics: { reworks:returns.size, blindRounds:blindRounds.size, selectedRounds:selectedRounds.size, confirmedMessages:confirmedMessages.size } };
 }
 
 export function historyMarkdown(record) {

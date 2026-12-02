@@ -22,6 +22,11 @@ const source = { id:meeting, topic:'同名会议', createdAt:'2026-01-01T10:00:0
   activeMembers:[], memberOrder:[], memberSettings:{} };
 appendEvent(meeting,{type:'meeting_start',payload:source},data);
 appendEvent(meeting,{type:'user_message',payload:{message:{id:'one',speaker:'用户',text:'记住这句',ts:source.createdAt}}},data);
+const snapshot = {id:'task',status:'returned',revision:3,dispatchId:3};
+appendEvent(meeting,{type:'meeting_config',payload:{tasks:[snapshot]}},data);
+appendEvent(meeting,{type:'meeting_config',payload:{tasks:[snapshot]}},data);
+appendEvent(meeting,{type:'final',payload:{reviewDecision:{id:'task',action:'return',revision:4}}},data);
+appendEvent(meeting,{type:'meeting_config',payload:{tasks:[{...snapshot,revision:5,dispatchId:5}]}},data);
 appendEvent(meeting,{type:'meeting_end',payload:{reason:'new-meeting'}},data);
 appendEvent('current',{type:'meeting_start',payload:{...source,id:'current',createdAt:'2026-01-02T10:00:00Z'}},data);
 const before = readEvents(meeting,data);
@@ -36,6 +41,7 @@ try {
   const q = '?room=' + room + '&id=' + meeting;
   const rows = await (await fetch(origin+'/history'+q)).json();
   assert.deepEqual(rows.map(row=>row.id),['current','previous']);
+  assert.equal(rows[1].metrics.reworks,2);
   assert.equal(rows[1].last,'记住这句');
   const download = await fetch(origin+'/transcript'+q+'&download=1');
   assert.match(download.headers.get('content-disposition'),/attachment/);
