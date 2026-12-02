@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 圆桌厅堂</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#1f2a2e;font:16px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+main{max-width:960px;margin:clamp(2rem,7vh,6rem) auto;padding:0 clamp(16px,4vw,48px)}
+header,.room,.actions,form,.history-header{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+header,.room,.history-header{justify-content:space-between}header{border-bottom:3px solid #384640;padding-bottom:1.3rem}
+h1,h2,h3,p{margin:0}h1,h2{font-family:"Songti SC",SimSun,serif}h1{font-size:clamp(2rem,5vw,3.5rem);line-height:1.15}
+input,button,summary,a{font:inherit}button,input,summary{border-radius:4px;padding:.35rem .8rem}button,summary{cursor:pointer}
+button{border:1px solid #a8b5ae;color:#205c55;background:transparent}button:hover,a:hover{background:#e1ebe6}
+button:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #2f7d73;outline-offset:2px}
+.primary,.enter{background:#384640;color:#fff;border-color:#384640}.primary:hover,.enter:hover{background:#4a5a50}
+input{background:#fff;border:1px solid #94a49c}input[type=number]{width:4rem}.room,.record{border-bottom:1px solid #c6d1cb;padding:1.2rem 0}
+.room-label{min-width:0;flex:1 1 12rem}.room h2{font-size:1.65rem}.room p,.record p{overflow-wrap:anywhere;color:#4b5a57}
+small{color:#465e58}.actions{gap:.65rem}.more{position:relative}.more button{position:absolute;right:0;z-index:1;background:white;white-space:nowrap}
+summary,a{color:#205c55}.record h3{margin:.3rem 0}.record .actions{margin-top:.7rem}#history{margin-top:2rem;padding:1.25rem;border-left:3px solid #2f7d73;background:#fff}
+#search{width:min(100%,30rem);margin-top:.8rem}#status:empty{display:none}#status{margin:.6rem 0}button:disabled{opacity:.6}
+@media(prefers-reduced-motion:no-preference){.record{animation:appear .16s ease-out}@keyframes appear{from{opacity:.25;transform:translateY(3px)}}}
+</style></head><body><main>
+<header><h1>圆桌厅堂</h1><form id="create"><label>桌数 <input id="count" type="number" min="1" max="50" value="1" required></label><button class="primary">新建圆桌</button></form></header>
+<p id="status" role="status"></p><section id="rooms" aria-label="圆桌列表"></section>
+<details id="archive" hidden><summary>收起的旧桌</summary><div id="oldRooms"></div></details>
+<section id="history" hidden><div class="history-header"><h2 id="historyTitle" tabindex="-1">历史会议</h2><button id="hideHistory">收起</button></div>
+<input id="search" type="search" aria-label="搜索历史会议" placeholder="搜索议题、末句或会议编号"><div id="records"></div></section>
+</main><script type="module">
+const $ = id => document.getElementById(id);
+const status = $('status');
+let records = [];
+let historyRoom;
+let requestVersion = 0;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+async function request(url, method = 'GET') {
+  const response = await fetch(url, { method });
+  if (response.status === 404) throw Error('当前厅堂服务需要更新，正常重开后可使用此功能。');
+  if (!response.ok) throw Error(await response.text());
+  return response.json();
+}
+function action(label, callback) {
+  const button = element('button', label);
+  button.type = 'button';
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await callback(); }
+    catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+  return button;
+}
+function showHistory() {
+  const search = $('search').value.trim().toLowerCase();
+  const rows = records.filter(r => [r.topic,r.last,r.id].join(' ').toLowerCase().includes(search));
+  $('records').replaceChildren(...rows.map(record => {
+    const row = element('article', '', 'record');
+    const when = record.createdAt ? new Date(record.createdAt).toLocaleString() : '';
+    row.append(element('small',when + ' · ' + record.id.slice(0,8)),element('h3',record.topic));
+    if (record.error) { row.append(element('p',record.error)); return row; }
+    row.append(element('p',record.last || '尚无发言'));
+    const query = new URLSearchParams({room:historyRoom,id:record.id});
+    const read = element('a','看原文');
+    read.href = '/transcript?' + query; read.target = '_blank'; read.rel='noopener';
+    const save = element('a','导出纪要'); save.href = read.href + '&download=1';
+    const resume = action('独立续聊', async () => {
+      const result = await request('/continue?' + query,'POST');
+      location.assign(result.url);
+    });
+    const nav = element('div','','actions'); nav.append(read,save,resume); row.append(nav); return row;
+  }));
+  if (!rows.length) $('records').append(element('p',search ? '没有匹配的会议' : '这张桌还没有历史会议'));
+}
+async function openHistory(entry) {
+  const version = ++requestVersion;
+  $('history').hidden = false;
+  $('historyTitle').textContent = entry.label + '的历史会议';
+  $('records').textContent = '正在读取…';
+  const result = await request('/history?' + new URLSearchParams({room:entry.id}));
+  if (version !== requestVersion) return;
+  historyRoom = entry.id; records = result; $('search').value = ''; showHistory();
+  $('historyTitle').focus();
+}
+async function refresh() {
+  const entries = await request('/rooms');
+  const visible = [], archived = [];
+  for (const entry of entries) {
+    const row = element('article','','room');
+    const label = element('div','','room-label');
+    label.append(element('small',entry.status),element('h2',entry.label));
+    if (entry.topic) label.append(element('p',entry.topic));
+    const enter = action('进入',async () => {
+      const result = await request('/activate/' + encodeURIComponent(entry.id),'POST');
+      if (result.status === 'missing') location.assign(result.url);
+      else status.textContent = '已选中' + entry.label;
+    });
+    enter.className = 'enter';
+    const controls = element('div','','actions');
+    controls.append(enter, action('历史',() => openHistory(entry)));
+    if (entry.status !== '可进入') {
+      const menu = element('details','','more');
+      menu.append(element('summary','更多'),action('关闭房间',async () => {
+        if (!confirm('关闭' + entry.label + '的服务？发言和纪要会保留。')) return;
+        await request('/close/' + encodeURIComponent(entry.id),'POST');
+        status.textContent='已请求关闭' + entry.label;
+        setTimeout(() => refresh().catch(e => status.textContent=e.message),850);
+      }));
+      controls.append(menu);
+    }
+    if (entry.archived || (entry.id !== 'main' && entry.status === '可进入')) {
+      controls.append(action(entry.archived ? '移回列表' : '收起旧桌', async () => {
+        await request((entry.archived ? '/unarchive/' : '/archive/') + encodeURIComponent(entry.id),'POST');
+        await refresh();
+      }));
+    }
+    row.append(label,controls);
+    (entry.archived ? archived : visible).push(row);
+  }
+  $('rooms').replaceChildren(...visible);
+  $('oldRooms').replaceChildren(...archived);
+  $('archive').hidden = archived.length === 0;
+}
+$('search').oninput = showHistory;
+$('hideHistory').onclick = () => { ++requestVersion; $('history').hidden=true; };
+$('create').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter; button.disabled = true;
+  try { await request('/create?count=' + encodeURIComponent($('count').value),'POST'); await refresh(); }
+  catch(error) { status.textContent=error.message; } finally { button.disabled=false; }
+};
+function update() { refresh().catch(error => status.textContent=error.message); }
+window.addEventListener('focus', update); update();
+
+</script></body></html>

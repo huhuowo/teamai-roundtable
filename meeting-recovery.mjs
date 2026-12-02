@@ -67,6 +67,11 @@ export function restoreMeeting(id, root, emptyMeeting) {
     dirty: true,
   });
   for (const event of events) {
+    if (event.type === 'history_import') {
+      state.messages.push(...event.payload.messages);
+      state.turnSeq += event.payload.messages.length;
+    }
+
     if (event.type === 'meeting_config') {
       const { topicNotice, ...meta } = event.payload || {};
       Object.assign(state, meta);

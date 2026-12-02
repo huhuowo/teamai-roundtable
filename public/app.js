@@ -680,7 +680,11 @@ function renderBlindDecision() {
     const option = el('option', null, candidate.id);
     option.value = candidate.id;
     choice.append(option);
-    groups.get(group).append(label, row);
+    const branch = el('article', 'review-branch');
+    row.open = group === '分歧与保留意见';
+    branch.append(label, row);
+    groups.get(group).classList.add('review-comparison');
+    groups.get(group).append(branch);
   }
   for (const [title, section] of groups) {
     if (!section.childElementCount) continue;
@@ -975,14 +979,16 @@ function bindUI() {
   });
 
   // 新建会议：空议题原样传空串给后端，由后端生成 2026weekN-第M次
-  $('newBtn').addEventListener('click', async () => {
-    const rawTopic = ($('topicInput').value || '').trim();
+  const lobbyBtn = $('lobbyBtn');
+  lobbyBtn.addEventListener('click', async () => {
+    lobbyBtn.disabled = true;
     try {
-      const next = await api('/api/meeting/new', { topic: rawTopic });
-      applyFullState(next);
-      showToast('已新建会议');
+      const active = await fetch('http://127.0.0.1:3846/return', { method:'POST' }).catch(() => null);
+      if (!active?.ok) await api('/api/lobby/open', {});
     } catch (err) {
-      showToast(err.message);
+      showToast('请双击桌面「AI圆桌会议」回到厅堂。' + err.message);
+    } finally {
+      lobbyBtn.disabled = false;
     }
   });
 
@@ -1060,10 +1066,35 @@ function bindUI() {
 
   $('stopBtn').addEventListener('click', () => api('/api/turn/stop', {}).catch((e) => showToast(e.message)));
 
+  let submittingTask = false;
+  let pendingTask = null;
+  const delegate = async () => {
+    if (submittingTask) return;
+    const input = $('msgInput'), title = input.value.trim(), meetingId = state.meeting.id;
+    if (!title) { input.focus(); return showToast('请输入交办事项'); }
+    const [executor, reviewer] = state.meeting.activeMembers;
+    if (!reviewer) return showToast('请启用至少两名成员');
+    submittingTask = true;
+    try {
+      if (!pendingTask || pendingTask.meetingId !== meetingId || pendingTask.title !== title) {
+        const { task } = await api('/api/meeting/tasks', { meetingId, action:'create', title,
+          criteria:'按任务原文完成，提交可定位的结果和依据，由验收人独立审核。', autoReview:true,
+          assignment:{executor, reviewer} });
+        pendingTask = {meetingId,title,id:task.id};
+      }
+      await api('/api/meeting/tasks/dispatch', {meetingId, taskId:pendingTask.id});
+      if (input.value.trim() === title) input.value='';
+      pendingTask=null;
+      showToast('已派发，提交后自动送审');
+    } catch (error) { showToast(error.message); }
+    finally { submittingTask=false; }
+  };
   const sendMessage = async () => {
     const input = $('msgInput');
     const text = (input.value || '').trim();
     if (!text) return;
+    const [executor, reviewer] = state.meeting.activeMembers;
+    if (reviewer && text.startsWith(executor + '执行') && text.endsWith(reviewer + '验收')) return delegate();
     input.value = '';
     try {
       await api('/api/user/message', { text });

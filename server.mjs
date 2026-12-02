@@ -1175,6 +1175,33 @@ const server = http.createServer(async (req, res) => {
         summaries: projectSummaries(events, { now: Date.now(), activeTurnIds }), inbox: inboxView(events) });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/lobby/open') {
+      const roomHost = '127.0.0.1:' + req.socket.localPort;
+      const localHost = 'localhost:' + req.socket.localPort;
+      if (![roomHost, localHost].includes(req.headers.host) || req.headers.origin !== 'http://' + req.headers.host) {
+        return sendJson(res, 403, { error: '请从本机圆桌页面打开厅堂' });
+      }
+      const lobbyOrigin = 'http://127.0.0.1:3846';
+      try {
+        const active = await fetch(lobbyOrigin + '/focus', { method: 'POST', headers: { origin: lobbyOrigin } });
+        if (active.ok) return sendJson(res, 200, { opening: true });
+      } catch (error) {
+        if (error.cause?.code !== 'ECONNREFUSED') throw error;
+      }
+      const launcher = spawn(process.execPath, [path.join(__dirname, 'lobby.mjs')], {
+        cwd: __dirname, detached: true, windowsHide: true, stdio: 'ignore',
+      });
+      await new Promise((resolve, reject) => {
+        launcher.once('spawn', resolve);
+        launcher.once('error', reject);
+      });
+      launcher.unref();
+      return sendJson(res, 202, { opening: true });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/room-info') {
+      return sendJson(res, 200, { topic: meeting.topic, busy: taskStatus().busy, minutesDir: MINUTES_DIR });
+    }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       return sendJson(res, 200, getPublicState());
     }
@@ -1663,6 +1690,10 @@ server.on('error', (err) => {
 
 server.listen(requestedPort, '127.0.0.1', () => {
   const addr = server.address();
+  if (DATA_DIR && path.basename(path.dirname(DATA_DIR)) === '.rooms') {
+    fs.writeFileSync(path.join(DATA_DIR, '.room-port.json'), JSON.stringify({ port: addr.port }));
+  }
+
   const url = `http://127.0.0.1:${addr.port}`;
   console.log(`[roundtable] AI 圆桌自由讨论沙龙 v3 已启动: ${url}`);
   if (autoExitOnClose) {

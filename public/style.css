@@ -234,3 +234,7 @@ body { display: flex; overflow: hidden; }
   .composer-row textarea, .member-controls select { min-width: 0; }
   .recovery-banner { flex-wrap: wrap; margin-inline: 12px; }
 }
+
+.review-comparison { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:.75rem; }
+.review-comparison h4 { grid-column:1/-1; margin-bottom:0; }
+.review-branch { border:1px solid currentColor; border-radius:.5rem; padding:.75rem; min-width:0; overflow-wrap:anywhere; }
