@@ -14,13 +14,12 @@
     <div class="brand">
       <div class="brand-row">
         <h1>AI 圆桌沙龙</h1>
-        <span class="ver-pill">v3</span>
+        <button id="sidebarToggle" class="btn" type="button" aria-controls="meetingSettings" aria-expanded="false">会议设置</button>
       </div>
-      <p class="brand-sub">清新排版 · 实时落盘 · 流式草稿 · 安全白名单图</p>
     </div>
-
+    <div id="meetingSettings">
     <section class="panel">
-      <label class="section-title" for="topicInput">本场议题（留空自动按 2026weekN 编号）</label>
+      <label class="section-title" for="topicInput">会议标题（回车保存，留空自动编号）</label>
       <input id="topicInput" type="text" placeholder="留空则自动编号，如 2026week1-第3次..." />
     </section>
 
@@ -70,15 +69,15 @@
 
     <details class="fold-box" open><summary>回合进度</summary><div id="progressList" class="fold-body muted">暂无回合进度</div></details>
     <details id="summaryBox" class="fold-box"><summary id="summaryTitle">阶段摘要（0）</summary><div id="summaryList" class="fold-body muted">暂无摘要</div></details>
-    <details id="blindDecisionPanel" hidden><summary>盲轮结果与分支决策</summary><div id="blindDecisionBody"></div></details>
-    <details id="taskPanel" open><summary>本场任务</summary><div id="taskCards"></div></details>
+    <details id="claimArchive" class="fold-box" hidden><summary>核验记录</summary><div class="fold-body"></div></details>
     <div class="aside-footer">
       <div class="btn-row">
-        <button id="lobbyBtn" type="button" class="btn flex-1">回到厅堂</button>
+        <button id="lobbyBtn" class="btn flex-1" type="button">回到厅堂</button>
         <button id="saveBtn" class="btn flex-1">导出纪要</button>
       </div>
       <button id="endBtn" class="btn">结束会议（保留服务）</button>
       <button id="shutdownBtn" class="btn danger">退出服务</button>
+    </div>
     </div>
   </aside>
 
@@ -96,6 +95,10 @@
 
     <div id="recoveryBanner" class="recovery-banner hidden"></div>
 
+    <section id="decisionSpotlight" class="decision-spotlight" aria-label="本场决定" aria-live="polite" hidden></section>
+    <details id="blindDecisionPanel" class="blind-decision-panel" hidden>
+      <summary>查看评审与选择方案</summary><div id="blindDecisionBody"></div>
+    </details>
     <div id="chat" class="chat-stream"></div>
     <button id="jumpLatestBtn" class="jump-latest" type="button">↓ 回到最新</button>
 

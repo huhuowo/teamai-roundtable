@@ -16,15 +16,33 @@ export function requestClaimVerification(meetingId, snapshot, root) {
   const previous = verificationEvents(meetingId, root).find(event =>
     event.type === 'claim_verification_requested' && event.payload.taskId === taskId);
   if (previous) {
-    if (previous.payload.claimId !== claimId || previous.payload.version !== version) {
+    if (previous.payload.claimId !== claimId || previous.payload.version !== version ||
+        (snapshot.text && (previous.payload.text !== snapshot.text || previous.payload.member !== snapshot.member))) {
       throw new Error('该核验任务已绑定到另一条判断或版本');
     }
     return previous;
   }
   return appendEvent(meetingId, {
     type: 'claim_verification_requested',
-    payload: { taskId, claimId, version },
+    payload: { taskId, claimId, version, ...(snapshot.text ? {
+      text: snapshot.text, messageId: snapshot.messageId, offset: snapshot.offset, member: snapshot.member,
+    } : {}) },
   }, root);
+}
+
+export function claimHistory(meetingId, root) {
+  const requests = new Map();
+  const latest = new Map();
+  for (const { type, payload } of verificationEvents(meetingId, root)) {
+    if (type === 'claim_verification_requested') {
+      requests.set(payload.taskId, { ...payload });
+      if (!latest.has(payload.claimId)) latest.set(payload.claimId, payload);
+    } else if (type === 'claim_revision') latest.set(payload.claimId, payload);
+    else if (type === 'claim_verification_completed' && requests.has(payload.taskId)) {
+      requests.get(payload.taskId).result = payload.result;
+    }
+  }
+  return { requests: [...requests.values()], latest: [...latest.values()] };
 }
 
 // Transport metadata belongs outside result. The event timestamp records first acceptance.

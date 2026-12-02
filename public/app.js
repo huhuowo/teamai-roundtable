@@ -7,6 +7,12 @@ const $ = (id) => document.getElementById(id);
 const AVATAR_URLS = { '用户': '/avatars/user.jpg' };
 const avatarUrl = (name) => AVATAR_URLS[name] || state?.members?.[name]?.avatar || null;
 
+const sidebarToggle = $('sidebarToggle');
+sidebarToggle.addEventListener('click', () => {
+  const expanded = sidebarToggle.getAttribute('aria-expanded') === 'true';
+  sidebarToggle.setAttribute('aria-expanded', String(!expanded));
+});
+
 let state = null;
 let draggingId = null;
 let toastTimer = null;
@@ -96,10 +102,237 @@ function scrollIfPinned(wasPinned, isNewMessage = true) {
   updateJumpLatestBtn();
 }
 
+let claimData = { requests: [], latest: [], running: [] };
+let claimRead = 0;
+const claimControls = new WeakMap();
+
+function claimButton(label, action) {
+  const button = el('button', 'btn', label);
+  button.type = 'button';
+  button.onclick = async () => {
+    button.disabled = true;
+    try { await action(); } catch (error) { showToast(error.message); }
+    finally { button.disabled = false; }
+  };
+  return button;
+}
+
+function verifierSelect() {
+  const select = el('select');
+  select.setAttribute('aria-label', '核验执行人');
+  for (const id of state.meeting.activeMembers) {
+    if (state.members[id]?.available) select.add(new Option(id, id));
+  }
+  return select;
+}
+
+function renderClaimRows(container, rows) {
+  container.replaceChildren();
+  for (const row of rows) {
+    const latest = claimData.latest.find(claim => claim.claimId === row.claimId);
+    const details = el('details');
+    const pending = claimData.running.includes(row.taskId);
+    const status = row.result?.status || (pending ? '核验中' : '未收到回报');
+    details.append(el('summary', '', (row.member || '核验') + ' · v' + row.version + ' · ' + status));
+    details.append(el('blockquote', '', row.text || '旧记录未保存原话'));
+    if (row.result) {
+      details.append(el('p', '', row.result.conclusion || '已收到回报'));
+      if (row.result.evidence) details.append(el('p', '', row.result.evidence));
+      if (row.result.matched) details.append(el('small', '', '工具调用记录已匹配'));
+      else if (row.result.matchRequested) details.append(el('small', '', '回执未对上执行记录'));
+    }
+    if (latest && row.text && !state.meeting.ended) {
+      const newer = latest.version > row.version;
+      if (newer) {
+        const checked = claimData.requests.some(item => item.claimId === row.claimId && item.version === latest.version);
+        details.append(el('p', '', '当前 v' + latest.version + (checked ? '（已有核验记录）' : '（待验）') + '：' + latest.text));
+      }
+      const lastRequest = claimData.requests.filter(item => item.claimId === row.claimId).at(-1);
+      if (lastRequest?.taskId === row.taskId) {
+        const meetingId = state.meeting.id;
+        details.append(claimButton('修订判断', async () => {
+          const text = window.prompt('修改判断，旧版核验记录会保留', latest.text);
+          if (!text?.trim() || text.trim() === latest.text) return;
+          await api('/api/claim-verifications', { meetingId, action: 'revise', claimId: row.claimId, version: latest.version, text });
+          await refreshClaims();
+        }));
+        if (newer || (!pending && (!row.result || row.result.status === '核验未完成'))) {
+          const picker = verifierSelect();
+          details.append(picker, claimButton('核验当前版本', async () => {
+            await api('/api/claim-verifications', { meetingId, messageId: latest.messageId, claimId: latest.claimId,
+              version: latest.version, member: picker.value });
+            await refreshClaims();
+          }));
+        }
+      }
+    }
+    container.append(details);
+  }
+}
+
+async function refreshClaims() {
+  const id = state?.meeting?.id;
+  if (!id || !state?.claimVerificationAvailable) return;
+  const serial = ++claimRead;
+  const data = await api('/api/claim-verifications?meetingId=' + encodeURIComponent(id));
+  if (serial !== claimRead || state.meeting.id !== id) return;
+  claimData = data;
+  for (const node of document.querySelectorAll('[data-claim-message]')) {
+    renderClaimRows(node, data.requests.filter(row => row.messageId === node.dataset.claimMessage));
+  }
+  const archive = $('claimArchive');
+  if (archive) {
+    archive.hidden = !data.requests.length;
+    renderClaimRows(archive.lastElementChild, data.requests);
+  }
+}
+
+function attachClaimControls(bubble, msg) {
+  if (!state?.claimVerificationAvailable || !msg.id || !msg.text?.trim() || msg.isPass || msg.system || !state?.meeting) return;
+  const meetingId = state.meeting.id;
+  const tools = el('div', 'message-tools');
+  if (!state.meeting.ended) {
+    tools.append(claimButton('核验这段原话', async () => {
+      const previous = claimControls.get(bubble);
+      if (previous?.isConnected) { previous.remove(); return; }
+      const form = el('div');
+      claimControls.set(bubble, form);
+      const source = el('textarea');
+      source.value = msg.text;
+      source.readOnly = true;
+      source.rows = 4;
+      source.style.width = '100%';
+      source.setAttribute('aria-label', '选择待核验原话');
+      const picker = verifierSelect();
+      form.append(el('p', '', '选中要核验的原话，或直接核验整段。'), source, picker,
+        claimButton('派发核验', async () => {
+          const selected = source.selectionStart !== source.selectionEnd;
+          const offset = selected ? source.selectionStart : 0;
+          const text = selected ? source.value.slice(offset, source.selectionEnd) : source.value;
+          await api('/api/claim-verifications', { meetingId, messageId: msg.id, member: picker.value, offset, text });
+          form.remove();
+          await refreshClaims();
+        }));
+      tools.append(form);
+    }));
+    bubble.append(tools);
+  }
+  const list = el('div');
+  list.dataset.claimMessage = msg.id;
+  renderClaimRows(list, claimData.requests.filter(row => row.messageId === msg.id));
+  bubble.append(list);
+}
+
+const decisionSources = new Map();
+const confirmations = new Map();
+
+function collectDecisionSource(msg) {
+  if (!msg.id || !msg.text?.trim() || msg.system || msg.isPass) return false;
+  const legacy = /^确认决策卡 #(\S+)$/.exec(msg.text.trim());
+  if (legacy && msg.speaker === '用户') {
+    confirmations.set(legacy[1], msg);
+    return true;
+  }
+  decisionSources.set(msg.id, msg);
+  return confirmations.has(msg.id);
+}
+
+let decisionViewKey = null;
+function renderDecisionSpotlight() {
+  const panel = $('decisionSpotlight');
+  const round = state?.meeting?.blindProposal;
+  const chosen = round?.candidates?.find(candidate => candidate.id === round.decision?.selectedId);
+  const entries = [...confirmations].flatMap(([id, confirmation]) => {
+    const msg = decisionSources.get(id);
+    if (!msg) return [];
+    const lines = msg.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const title = lines.find(line => /^(?:我(?:们)?(?:决定|建议|提议)|决定|决议|就按|定了|采用)/.test(line)) || lines[0];
+    return [{ title, link: '#chat-msg-' + encodeURIComponent(id), label: '查看原话与依据', at: confirmation.ts || msg.ts }];
+  });
+  if (chosen) {
+    const title = chosen.text.split(/\r?\n/).find(line => line.trim())?.trim() || chosen.id;
+    entries.push({ title, link: '#blindDecisionPanel', label: '已选 ' + chosen.id + ' · 查看评审', at: round.decision.confirmedAt });
+  }
+  entries.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+  const key = JSON.stringify(entries);
+  if (decisionViewKey === key) return;
+  decisionViewKey = key;
+  const wasOpen = panel.querySelector('details')?.open;
+  const scroll = panel.scrollTop;
+  const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+  panel.hidden = !entries.length;
+  panel.replaceChildren();
+  if (!entries.length) return;
+  const linkFor = entry => {
+    const link = el('a', '', entry.label);
+    link.href = entry.link;
+    link.textContent = entry.link === '#blindDecisionPanel' ? entry.label : '看原话';
+    if (entry.link === '#blindDecisionPanel') link.addEventListener('click', () => { $('blindDecisionPanel').open = true; });
+    return link;
+  };
+  const [latest, ...earlier] = entries;
+  const headline = title => title.replace(/^#{1,6}\s+/, '').replace(/\*\*(.+?)\*\*/g, '$1');
+  panel.append(el('span', 'decision-label', '已决定'), el('strong', 'decision-title', headline(latest.title)), linkFor(latest));
+  if (earlier.length) {
+    const history = el('details', 'decision-history');
+    history.open = Boolean(wasOpen);
+    history.append(el('summary', '', '此前决定（' + earlier.length + '）'));
+    for (const entry of earlier) {
+      const row = el('div', 'decision-history-row');
+      row.append(el('span', 'decision-excerpt', headline(entry.title)), linkFor(entry));
+      history.append(row);
+    }
+    panel.append(history);
+  }
+  if (focused) {
+    const replacement = focused.matches('summary') ? panel.querySelector('summary')
+      : [...panel.querySelectorAll('a')].find(a => a.hash === focused.hash);
+    replacement?.focus({ preventScroll: true });
+  }
+  panel.scrollTop = scroll;
+}
+
+function markDecisionSaved(button) {
+  button.textContent = '✓ 已记为决定';
+  button.disabled = true;
+  button.dataset.saved = 'true';
+}
+
+function addDecisionAction(head, msg) {
+  if (!state.meeting || state.meeting.ended || !Array.isArray(state.meeting.decisionConfirmations)
+    || !decisionSources.has(msg.id)) return;
+  const button = el('button', 'decision-action', '记为决定');
+  button.type = 'button';
+  button.dataset.decisionMessage = msg.id;
+  button.setAttribute('aria-live', 'polite');
+  if (confirmations.has(msg.id)) markDecisionSaved(button);
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    button.textContent = '正在保存…';
+    const meetingId = state.meeting.id;
+    try {
+      const record = await api('/api/decision-cards/confirm', { meetingId, messageId: msg.id });
+      if (state.meeting.id === meetingId) {
+        confirmations.set(msg.id, record);
+        markDecisionSaved(button);
+        renderDecisionSpotlight();
+      }
+    } catch (error) {
+      if (!confirmations.has(msg.id)) {
+        button.textContent = '保存失败 · 重试';
+        button.disabled = false;
+        showToast(error.message);
+      }
+    }
+  });
+  head.append(button);
+}
+
 function buildMessageNode(msg) {
   const isUser = msg.speaker === '用户';
   const mem = state?.members?.[msg.speaker];
   const row = el('div', `msg ${isUser ? 'user' : 'ai'}`);
+  if (msg.id) row.id = 'chat-msg-' + msg.id;
   row.appendChild(createAvatarEl(msg.speaker, mem?.badge || (isUser ? '我' : '?'), mem?.color || '#2563eb'));
 
   const bubble = el('div', 'bubble');
@@ -114,16 +347,19 @@ function buildMessageNode(msg) {
   if (msg.interrupt) head.appendChild(el('span', 'pill interrupt', '插话断点'));
   if (msg.sourceType) head.appendChild(el('span', 'pill source', msg.sourceType));
   if (msg.time) head.appendChild(el('span', 'msg-time', msg.time));
+  addDecisionAction(head, msg);
   bubble.appendChild(head);
 
   const body = el('div', 'msg-body');
   body.innerHTML = renderMarkdown(msg.text || '', { meetingId: state?.meeting?.id });
   bubble.appendChild(body);
+  attachClaimControls(bubble, msg);
   row.appendChild(bubble);
   return row;
 }
 
 function appendMessage(msg) {
+  if (collectDecisionSource(msg)) renderDecisionSpotlight();
   const chat = $('chat');
   if (!chat) return;
   const pinned = isNearBottom(chat);
@@ -229,7 +465,15 @@ function renderMembers() {
     chk.addEventListener('change', async () => {
       const cur = new Set(state.meeting?.activeMembers || allIds);
       if (chk.checked) cur.add(id); else cur.delete(id);
-      await api('/api/meeting/config', { activeMembers: [...cur] }).catch((err) => showToast(err.message));
+      chk.disabled = true;
+      try {
+        await api('/api/meeting/config', { activeMembers: [...cur] });
+      } catch (error) {
+        chk.checked = (state.meeting?.activeMembers || allIds).includes(id);
+        showToast(error.message);
+      } finally {
+        chk.disabled = false;
+      }
     });
     top.appendChild(chk);
     top.appendChild(createAvatarEl(id, m.badge, m.color));
@@ -239,37 +483,58 @@ function renderMembers() {
 
     if (m.canSwitchModel || m.canSwitchEffort) {
       const ctrl = el('div', 'member-controls');
-      if (m.canSwitchModel) {
+      let currentModel = setting.model || m.defaultModel;
+      let effortSlot = null;
+      // 思考强度随模型收窄：某些模型不支持某档（如 Luna 无 ultra），切模型时同步重算
+      const effortsFor = (model) => (m.effortPresets || [m.defaultEffort])
+        .filter((e) => !((m.effortExclusions && m.effortExclusions[model]) || []).includes(e));
+      const buildEffortSelect = (model, value) => {
+        const list = effortsFor(model);
+        const chosen = list.includes(value) ? value : (list.includes(m.defaultEffort) ? m.defaultEffort : list[0]);
         const sel = document.createElement('select');
-        for (const p of m.modelPresets || [m.defaultModel]) {
+        for (const p of list) {
           const opt = document.createElement('option');
           opt.value = p;
-          opt.textContent = p === 'default' ? '跟随 CLI 默认' : p;
-          if (p === setting.model) opt.selected = true;
+          opt.textContent = `思考:${p}`;
+          if (p === chosen) opt.selected = true;
           sel.appendChild(opt);
         }
         sel.addEventListener('change', async () => {
           await api('/api/meeting/config', {
-            memberSettings: { [id]: { ...setting, model: sel.value } },
-          }).catch((err) => showToast(err.message));
+            memberSettings: { [id]: { ...setting, model: currentModel, effort: sel.value } },
+          }).catch(err => { renderMembers(); showToast(err.message); });
+        });
+        return sel;
+      };
+      if (m.canSwitchModel) {
+        const sel = document.createElement('select');
+        for (const p of (m.modelPresets || [m.defaultModel])) {
+          const opt = document.createElement('option');
+          opt.value = p;
+          opt.textContent = p === 'default' ? '跟随 CLI 默认' : p;
+          if (p === currentModel) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        sel.addEventListener('change', async () => {
+          currentModel = sel.value;
+          const list = effortsFor(currentModel);
+          const nextEffort = list.includes(setting.effort)
+            ? setting.effort
+            : (list.includes(m.defaultEffort) ? m.defaultEffort : list[0]);
+          if (effortSlot) {
+            const rebuilt = buildEffortSelect(currentModel, nextEffort);
+            effortSlot.replaceWith(rebuilt);
+            effortSlot = rebuilt;
+          }
+          await api('/api/meeting/config', {
+            memberSettings: { [id]: { ...setting, model: currentModel, effort: nextEffort } },
+          }).catch(err => { renderMembers(); showToast(err.message); });
         });
         ctrl.appendChild(sel);
       }
       if (m.canSwitchEffort) {
-        const sel = document.createElement('select');
-        for (const p of m.effortPresets || [m.defaultEffort]) {
-          const opt = document.createElement('option');
-          opt.value = p;
-          opt.textContent = `思考:${p}`;
-          if (p === setting.effort) opt.selected = true;
-          sel.appendChild(opt);
-        }
-        sel.addEventListener('change', async () => {
-          await api('/api/meeting/config', {
-            memberSettings: { [id]: { ...setting, effort: sel.value } },
-          }).catch((err) => showToast(err.message));
-        });
-        ctrl.appendChild(sel);
+        effortSlot = buildEffortSelect(currentModel, setting.effort);
+        ctrl.appendChild(effortSlot);
       }
       card.appendChild(ctrl);
     }
@@ -335,7 +600,6 @@ function renderRecoveryBanner(recoveryInfo, recoverableList = []) {
   banner.className = 'recovery-banner hidden';
 }
 
-let taskSnapshot;
 let pendingActionDialog;
 let actionNoticeMeeting;
 const promptedActions = new Set();
@@ -369,7 +633,7 @@ function openTaskAction(meetingId, initialTask) {
   const send = async action => {
     const task = state?.meeting?.id === meetingId && state.meeting.tasks.find(item => item.id === taskId);
     if (!task || task.status !== initialTask.status) {
-      status.textContent = '待办已变化，请从侧栏重新打开。';
+      status.textContent = '待办已变化，可在聊天框询问「任务卡在哪」。';
       confirm.disabled = problem.disabled = true;
       return;
     }
@@ -390,7 +654,7 @@ function openTaskAction(meetingId, initialTask) {
       dialog.close();
       const message = next.userAction.result.message;
       showToast(continuation?.queued ? message + ' 已安排继续。'
-        : message + ' 可从任务卡继续派工。' + (continuation?.error ? ' ' + continuation.error : ''));
+        : message + ' 后续任务还没开始。' + (continuation?.error ? ' ' + continuation.error : ''));
     } catch (error) {
       status.textContent = error.message;
     } finally {
@@ -402,7 +666,10 @@ function openTaskAction(meetingId, initialTask) {
   later.addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
     dialog.remove();
-    if (pendingActionDialog === dialog) pendingActionDialog = null;
+    if (pendingActionDialog === dialog) {
+      pendingActionDialog = null;
+      renderTaskActions();
+    }
   });
   if ('Notification' in window && Notification.permission === 'default') {
     const enable = el('button', 'btn', '开启系统提醒');
@@ -421,175 +688,21 @@ function openTaskAction(meetingId, initialTask) {
   dialog.show();
 }
 
-function renderTaskCards() {
+function renderTaskActions() {
   if (!state?.meeting?.tasks) return;
-  const { id: meetingId, activeMembers, tasks } = state.meeting;
+  const { id: meetingId, tasks } = state.meeting;
   if (actionNoticeMeeting !== meetingId) {
     pendingActionDialog?.close();
     promptedActions.clear();
     actionNoticeMeeting = meetingId;
   }
-  const key = JSON.stringify([meetingId, activeMembers, tasks]);
-  if (key === taskSnapshot) return;
-  taskSnapshot = key;
-  const evidenceLabels = { changes:'变动摘要', verification:'验证输出', entry:'交付入口', risks:'风险或未验证项' };
-  const cards = $('taskCards');
-  cards.replaceChildren();
-  const add = (parent, tag, text) => {
-    const el = document.createElement(tag);
-    if (text) el.textContent = text;
-    parent.append(el);
-    return el;
-  };
-  const field = (parent, name, tag, value = '') => {
-    const label = add(parent, 'label', name);
-    const el = add(label, tag);
-    if (tag === 'select') {
-      for (const member of activeMembers) add(el, 'option', member).value = member;
-    }
-    el.value = value;
-    return el;
-  };
-  const button = (parent, label, makeBody) => {
-    const el = add(parent, 'button', label);
-    el.type = 'button';
-    el.addEventListener('click', async () => {
-      el.disabled = true;
-      try {
-        await api('/api/meeting/tasks', { meetingId, ...makeBody() });
-        state = await api('/api/state');
-        renderTaskCards();
-      } catch (error) {
-        showToast(error.message);
-      } finally {
-        el.disabled = false;
-      }
-    });
-  };
-  const assignmentFields = (parent, assignment = {}) => {
-    const executor = field(parent, '执行人', 'select', assignment.executor ?? activeMembers[0]);
-    const reviewer = field(parent, '验收人', 'select', assignment.reviewer ?? activeMembers[1]);
-    return () => ({ executor: executor.value, reviewer: reviewer.value });
-  };
-  if (activeMembers.length >= 2) {
-    const create = add(cards, 'fieldset');
-    add(create, 'legend', '新增任务');
-    const title = field(create, '标题', 'input');
-    const criteria = field(create, '验收标准', 'input');
-    const paths = field(create, '可写文件（相对执行人工作区，每行一项，留空只读）', 'textarea');
-    const contextFiles = field(create, '上下文文件（相对执行人工作区，每行一项，首次派发时冻结成快照，最多 20 项）', 'textarea');
-    const stageWrites = field(create, '先改暂存副本，验收后手动写回', 'input');
-    stageWrites.type = 'checkbox';
-    const hardChecks = field(create, '硬门禁（可选，每行填写 SHA-256 和可写文件路径，中间用空格分隔）', 'textarea');
-    const autoReview = field(create, '提交后自动派发给验收人', 'input');
-    autoReview.type = 'checkbox';
-    const assignment = assignmentFields(create);
-    const lines = el => el.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
-    button(create, '添加', () => ({ action: 'create', title: title.value, criteria: criteria.value, autoReview: autoReview.checked, stageWrites: stageWrites.checked && lines(paths).length > 0, writablePaths: lines(paths), contextFiles: lines(contextFiles), hardChecks: lines(hardChecks).map(line => {
-      const [sha256 = '', path = ''] = line.split(/\s(.+)/, 2);
-      return { kind: 'staged_sha256', path: path.trim(), sha256 };
-    }), assignment: assignment() }));
-  }
-  const statuses = { assigned: '待提交', review: '待验收', awaiting_user: '等待你操作', returned: '已退回', accepted: '已验收', writeback_pending: '待写回', writeback_conflict: '写回冲突', writeback_unconfirmed: '写回待核对' };
   for (const task of tasks) {
-    const card = add(cards, 'fieldset');
-    add(card, 'legend', task.title + ' · ' + statuses[task.status]);
-    add(card, 'p', '验收标准：' + task.criteria);
-    add(card, 'p', '可写文件：' + (task.writablePaths?.join('、') || '无（只读）'));
-    add(card, 'p', '执行人：' + task.assignment.executor + ' · 验收人：' + task.assignment.reviewer);
-    if (task.contextFiles?.length) {
-      add(card, 'p', '上下文（通过圆桌只读引用）：' + task.contextFiles.join('、') +
-        (task.context ? ` · 已冻结 ${task.context.bundleHash.slice(0, 12)}…` : ' · 首次派发时冻结'));
-      if (task.contextHistory?.length) add(card, 'p', '历次快照：' + task.contextHistory.map(c => c.bundleHash.slice(0, 12)).join('、'));
-      if (task.context && ['assigned', 'returned'].includes(task.status)) {
-        button(card, '更新上下文（下次派发读新版）', () => ({ action: 'refresh_context', id: task.id, revision: task.revision }));
-      }
-    }
-    for (const check of task.hardChecks ?? []) {
-      const result = task.hardCheckResults?.find(item => item.path === check.path);
-      const label = { pass: '通过', fail: '失败', pending: '待核验' }[result?.status] || '待核验';
-      add(card, 'p', '硬门禁 ' + label + ' · ' + check.path + ' · 目标 ' + check.sha256 +
-        (result?.actual ? ' · 实测 ' + result.actual : ''));
-    }
-    if (task.reworkCount) add(card, 'p', '已退回 ' + task.reworkCount + ' 次');
-    if (typeof task.evidence === 'string') add(card, 'p', '交付证据：' + task.evidence);
-    else if (task.evidence) {
-      for (const [key, label] of Object.entries(evidenceLabels)) {
-        add(card, 'strong', label);
-        const value = task.evidence[key];
-        const line = add(card, 'p', value);
-        if (key === 'entry') {
-          if (/^https?:\/\/[^\s]+$/i.test(value)) {
-            const link = document.createElement('a');
-            link.textContent = value; link.href = value; link.target = '_blank'; link.rel = 'noopener noreferrer';
-            line.replaceChildren(link);
-          } else line.innerHTML = renderMarkdown(value, { meetingId });
-        }
-      }
-    }
-    if (task.review?.reason) add(card, 'p', (task.status === 'returned' ? '退回理由：' : '验收理由：') + task.review.reason);
-    if (task.staging) {
-      add(card, 'p', '暂存改动：' + (task.staging.changes.map(change => change.kind + ' ' + change.rel).join('、') || '无'));
-    }
-    const writebackReasons = {
-      original_changed: '原文件在验收期间已改变',
-      staging_changed_after_review: '暂存文件在验收后已改变',
-    };
-    if (task.writeback?.reason) {
-      add(card, 'p', writebackReasons[task.writeback.reason] || task.writeback.reason);
-    }
-    if (['awaiting_user', 'writeback_pending'].includes(task.status)) {
-      const writing = task.status === 'writeback_pending';
-      const action = add(card, 'button', writing ? '写回已验收改动' : '查看用户待办');
-      action.type = 'button';
-      action.addEventListener('click', () => openTaskAction(meetingId, task));
-      if (task.userAction?.result) add(card, 'p', task.userAction.result.message);
-      const noticeKey = JSON.stringify([task.id, task.dispatchId, task.status]);
-      if (!promptedActions.has(noticeKey)) {
-        promptedActions.add(noticeKey);
-        if (!pendingActionDialog?.open) openTaskAction(meetingId, task);
-        if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-          try { new Notification('AI 圆桌需要你操作', { body: writing ? '有已验收的任务等待写回。' : '有任务等待你处理。', icon: '/icon.png' }); } catch {}
-        }
-      }
-      continue;
-    }
-    if (['accepted', 'writeback_conflict', 'writeback_unconfirmed'].includes(task.status)) continue;
-    const upload = add(card, 'button', '上传本卡材料');
-    upload.type = 'button';
-    upload.addEventListener('click', () => window.roundtableMaterials.pickAndUpload(task.id));
-    const dispatch = add(card, 'button', task.status === 'review' ? '启动验收人' : '启动执行人');
-    dispatch.type = 'button';
-    let retry = false;
-    dispatch.addEventListener('click', async () => {
-      dispatch.disabled = true;
-      try {
-        await api('/api/meeting/tasks/dispatch', { meetingId, taskId: task.id, retry });
-        retry = false;
-        dispatch.textContent = task.status === 'review' ? '启动验收人' : '启动执行人';
-      } catch (error) {
-        retry = error.dispatchState === 'start_failed';
-        if (retry) dispatch.textContent = '重试启动';
-        showToast(error.message);
-      } finally {
-        dispatch.disabled = false;
-      }
-    });
-    const assignment = assignmentFields(card, task.assignment);
-    const makeBody = (action, extra) => ({
-      action, id: task.id, revision: task.revision,
-      dispatchId: task.dispatchId ?? task.submissionRevision ?? task.revision, ...extra,
-    });
-    button(card, '更新分工', () => makeBody('assign', { assignment: assignment() }));
-    if (task.status === 'review') {
-      const reason = field(card, '退回理由', 'input');
-      button(card, '记录验收通过', () => makeBody('accept', { actor: task.assignment.reviewer }));
-      button(card, '记录退回', () => makeBody('return', { actor: task.assignment.reviewer, reason: reason.value }));
-    } else {
-      const fields = Object.entries(evidenceLabels).map(([key, label]) => [key, field(card, label, 'textarea')]);
-      button(card, '记录交付', () => makeBody('submit', { actor: task.assignment.executor,
-        evidence: Object.fromEntries(fields.map(([key, input]) => [key, input.value.trim()])) }));
-    }
+    const noticeKey = JSON.stringify([task.id, task.dispatchId, task.status]);
+    if (!['awaiting_user', 'writeback_pending'].includes(task.status) || promptedActions.has(noticeKey)) continue;
+    if (pendingActionDialog?.open) return;
+    promptedActions.add(noticeKey);
+    openTaskAction(meetingId, task);
+    return;
   }
 }
 
@@ -633,6 +746,7 @@ function renderBlindDecision() {
   const panel = $('blindDecisionPanel');
   const body = $('blindDecisionBody');
   const round = state?.meeting?.blindProposal;
+  renderDecisionSpotlight();
   if (!panel || !body) return;
   panel.hidden = !round?.reviewed;
   if (!round?.reviewed) return;
@@ -740,17 +854,28 @@ function renderBlindDecision() {
   choices.append(choice, choose, constraint, reopen, status);
 }
 
+function renderMeetingTitle() {
+  const topic = state.meeting?.topic || '';
+  $('headerTopic').textContent = topic || '未命名会议';
+  if (document.activeElement !== $('topicInput')) $('topicInput').value = topic;
+  document.title = 'AI 圆桌自由讨论沙龙' + (topic ? ' · ' + topic : '');
+}
+
 function applyFullState(nextState) {
+  if (state?.meeting?.id !== nextState.meeting?.id) claimData = { requests: [], latest: [], running: [] };
   state = nextState;
+  decisionSources.clear();
+  confirmations.clear();
+  for (const item of state.meeting?.decisionConfirmations || []) confirmations.set(item.messageId, item);
+  for (const msg of state.meeting?.messages || []) collectDecisionSource(msg);
+  renderDecisionSpotlight();
+  refreshClaims().catch(error => showToast(error.message));
   if (nextState?.paths) configureRendererPaths(nextState.paths);
   updateStatus(nextState);
-  renderTaskCards();
+  renderTaskActions();
   renderBlindDecision();
-  $('headerTopic').textContent = state.meeting?.topic || '未命名会议';
+  renderMeetingTitle();
   $('meetingIdTag').textContent = state.meeting?.id || '';
-  if ($('topicInput') && document.activeElement !== $('topicInput')) {
-    $('topicInput').value = state.meeting?.topic || '';
-  }
   renderMembers();
 
   const chat = $('chat');
@@ -881,6 +1006,7 @@ function renderSummaries(cards) {
 
 function connectSSE() {
   const es = new EventSource('/api/events');
+  es.addEventListener('claim-update', () => refreshClaims().catch(error => showToast(error.message)));
   es.addEventListener('init', (e) => { const snapshot = JSON.parse(e.data); updateStatus(snapshot); trackProgress(Boolean(snapshot.busy)); showEnded(snapshot.meeting?.ended || null); });
   es.addEventListener('status', (e) => { const status = JSON.parse(e.data); updateStatus(status); trackProgress(Boolean(status.busy || status.running)); });
   es.addEventListener('meeting_ended', (e) => showEnded(JSON.parse(e.data)));
@@ -907,9 +1033,30 @@ function connectSSE() {
     const d = JSON.parse(e.data);
     appendNotice(`❌ ${d.speaker || '系统'}：${d.message || '执行出错'}`, true);
   });
+  es.addEventListener('decision-confirmed', e => {
+    const { meetingId, confirmation } = JSON.parse(e.data);
+    if (state?.meeting?.id !== meetingId) return;
+    confirmations.set(confirmation.messageId, confirmation);
+    const message = document.getElementById('chat-msg-' + confirmation.messageId);
+    const button = message?.querySelector('[data-decision-message]');
+    if (button) markDecisionSaved(button);
+    renderDecisionSpotlight();
+  });
   es.addEventListener('config', (e) => {
-    state = JSON.parse(e.data);
-    renderTaskCards();
+    const next = JSON.parse(e.data);
+    if (!next.settingNoticesAvailable && state?.meeting?.id === next.meeting?.id) {
+      for (const [member, setting] of Object.entries(next.meeting.memberSettings || {})) {
+        const before = state.meeting.memberSettings?.[member];
+        if (!before) continue;
+        const changes = [];
+        if (before.model !== setting.model) changes.push('模型 ' + before.model + ' → ' + setting.model);
+        if (before.effort !== setting.effort) changes.push('思考强度 ' + before.effort + ' → ' + setting.effort);
+        if (changes.length) appendNotice(member + ' · ' + changes.join('，') + '。从该成员下一次调用生效。');
+      }
+    }
+    state = next;
+    renderMeetingTitle();
+    renderTaskActions();
     renderBlindDecision();
     renderMembers();
     scheduleProgressRefresh();
@@ -984,6 +1131,22 @@ function notifyDiscussionEnded(text) {
   window.addEventListener('focus', restore);
 }
 
+function spokenAssignment(text, members) {
+  const command = text.replace(/^(?:请|麻烦|让)\s*/, '');
+  const executor = members.find(name => command.startsWith(name));
+  if (!executor) return null;
+  const work = command.slice(executor.length).replace(/^[，,：:\s]+/, '');
+  if (!/^(?:帮我|帮忙)?(?:做|执行|处理|复现|完成|检查|核对|修复|排查|看看|查一下)/.test(work)) return null;
+  const reviewer = members.find(name => {
+    const at = work.lastIndexOf(name);
+    if (name === executor || at < 1) return false;
+    if (!/^\s*(?:负责|帮我|帮忙)?(?:审核|验收|复核|校验|把关)[。！!\s]*$/.test(work.slice(at + name.length))) return false;
+    return !/(?:不|别|不要|不需要)(?:请|让|由)?\s*$/.test(work.slice(0, at));
+  });
+  if (!reviewer) return null;
+  return { executor, reviewer };
+}
+
 function bindUI() {
   $('chat').addEventListener('scroll', updateJumpLatestBtn);
   $('jumpLatestBtn').addEventListener('click', () => {
@@ -995,7 +1158,6 @@ function bindUI() {
     $('customStepsInput').classList.toggle('hidden', $('stepsSelect').value !== 'custom');
   });
 
-  // 新建会议：空议题原样传空串给后端，由后端生成 2026weekN-第M次
   const lobbyBtn = $('lobbyBtn');
   lobbyBtn.addEventListener('click', async () => {
     lobbyBtn.disabled = true;
@@ -1085,12 +1247,9 @@ function bindUI() {
 
   let submittingTask = false;
   let pendingTask = null;
-  const delegate = async () => {
+  const delegate = async (executor, reviewer) => {
     if (submittingTask) return;
     const input = $('msgInput'), title = input.value.trim(), meetingId = state.meeting.id;
-    if (!title) { input.focus(); return showToast('请输入交办事项'); }
-    const [executor, reviewer] = state.meeting.activeMembers;
-    if (!reviewer) return showToast('请启用至少两名成员');
     submittingTask = true;
     try {
       if (!pendingTask || pendingTask.meetingId !== meetingId || pendingTask.title !== title) {
@@ -1102,7 +1261,7 @@ function bindUI() {
       await api('/api/meeting/tasks/dispatch', {meetingId, taskId:pendingTask.id});
       if (input.value.trim() === title) input.value='';
       pendingTask=null;
-      showToast('已派发，提交后自动送审');
+      showToast('已交办，提交后自动送审');
     } catch (error) { showToast(error.message); }
     finally { submittingTask=false; }
   };
@@ -1110,8 +1269,18 @@ function bindUI() {
     const input = $('msgInput');
     const text = (input.value || '').trim();
     if (!text) return;
-    const [executor, reviewer] = state.meeting.activeMembers;
-    if (reviewer && text.startsWith(executor + '执行') && text.endsWith(reviewer + '验收')) return delegate();
+    const assignment = spokenAssignment(text, state.meeting.activeMembers);
+    if (assignment) return delegate(assignment.executor, assignment.reviewer);
+    if (/^(?:查一下)?(?:任务)?卡在哪[里儿]?[？?。\s]*$/.test(text)) {
+      input.value = '';
+      if (!state.meeting.tasks?.length) return showToast('本场暂无已派任务');
+      const task = state.meeting.tasks.find(item => ['awaiting_user', 'writeback_pending'].includes(item.status)) || state.meeting.tasks.at(-1);
+      if (['awaiting_user', 'writeback_pending'].includes(task.status)) return openTaskAction(state.meeting.id, task);
+      const labels = { assigned: '等待交付', review: '等待审核', returned: '已退回', accepted: '已验收', writeback_conflict: '写回冲突', writeback_unconfirmed: '写回待核对' };
+      const result = task.review?.reason || task.evidence?.changes || (typeof task.evidence === 'string' ? task.evidence : '');
+      appendNotice(task.title + ' · ' + (labels[task.status] || task.status) + (result ? ' · ' + result : ''));
+      return;
+    }
     input.value = '';
     try {
       await api('/api/user/message', { text });
@@ -1321,8 +1490,23 @@ async function refreshQuota() {
 
 async function init() {
   bindUI();
+  const title = $('topicInput');
+  title.addEventListener('change', async () => {
+    try {
+      const saved = await api('/api/meeting/config', {topic: title.value.trim()});
+      title.value = saved.meeting.topic;
+      showToast('会议标题已保存');
+    } catch (error) { title.value = state.meeting.topic; showToast(error.message); }
+  });
+  title.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) title.blur(); });
   const cur = await api('/api/state');
   applyFullState(cur);
+  if (location.hash === '#edit-topic') {
+    sidebarToggle.setAttribute('aria-expanded', 'true');
+    title.focus();
+    title.select();
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   trackProgress(Boolean(cur.busy));
   connectSSE();
   refreshMaterials();

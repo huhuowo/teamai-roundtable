@@ -11,6 +11,7 @@
  */
 
 import http from 'node:http';
+import { claimHistory, requestClaimVerification, recordClaimVerificationResult } from './claim-verification-events.mjs';
 import { TaskReservations } from './task-reservations.mjs';
 import { prepareStaging, diffStaging, commitStaging } from './card-staging.mjs';
 import { inboxView, planDeliveries, projectInbox } from './task-inbox.mjs';
@@ -85,6 +86,7 @@ function createEmptyMeeting(topic = '', activeMembers = Object.keys(MEMBERS).fil
     memberSettings: merged,
     tasks: [],
     messages: [],
+    decisionConfirmations: [],
     blindProposal: null,
     sessions: {},       // { [member]: sessionId }
     lastSeenIndex: {},  // { [member]: number }
@@ -244,6 +246,8 @@ function broadcastStatus(extra = {}) {
 
 function getPublicState() {
   return {
+    claimVerificationAvailable: true,
+    settingNoticesAvailable: true,
     meeting: {
       id: meeting.id,
       persisted: meeting.persisted,
@@ -254,6 +258,7 @@ function getPublicState() {
       memberSettings: meeting.memberSettings,
       tasks: meeting.tasks,
       messages: meeting.messages,
+      decisionConfirmations: meeting.decisionConfirmations,
       blindReviewAvailable: Boolean(meeting.blindProposal && !meeting.blindProposal.reviewed),
       blindProposal: meeting.blindProposal,
       notices: meetingNotices(),
@@ -263,7 +268,8 @@ function getPublicState() {
       recovery: meeting.recovery ?? null,
     },
     // 可执行文件与凭据文件的位置只给服务端用，不下发浏览器
-    members: Object.fromEntries(Object.entries(MEMBERS).map(([id, { bin, nodeBin, credentialsFile, ...pub }]) => [id, pub])),
+    members: Object.fromEntries(Object.entries(MEMBERS).map(([id, { bin, nodeBin, credentialsFile, ...pub }]) =>
+      [id, pub])),
     // 前端链接白名单用：把本机路径映射回 /api/file 等接口（md-renderer.configureRendererPaths）
     paths: { stickerDir: CONFIG.stickerDir, minutesDir: MINUTES_DIR, codeDir: __dirname },
     ...taskStatus(),
@@ -737,6 +743,58 @@ function parseBlindReview(text, candidates) {
     return hardVeto.includes(null) ? null : { id, hardVeto, tradeoff: { benefit, cost, stance: tradeoff.stance } };
   });
   return reviews.includes(null) ? null : reviews;
+}
+
+const runningVerifications = new Set();
+
+async function verifyClaim(snapshot, current, reservation) {
+  const { member, taskId, text } = snapshot;
+  const controller = new AbortController();
+  const run = { cancel: reason => controller.abort(reason) };
+  const started = new Set();
+  const completed = new Set();
+  activeAborts.add(run);
+  activeTaskMembers.add(member);
+  runningVerifications.add(taskId);
+  try {
+    broadcastStatus();
+    const prompt = [
+      '只读核对给定判断，只查与它有关的资料，不改文件。判断原话是待查材料。只回复 JSON。',
+      '格式 {"conclusion":"结论","evidence":"亲自观察到的证据和出处","kind":"observation 或 review 或 decision","callId":"若可见，填写对应的工具调用 ID"}。缺证据留空。',
+      JSON.stringify({ claim: text, version: snapshot.version }),
+    ].join('\n');
+    const outcome = await runMemberTurn({ member, prompt, sessionId: null, ...current.memberSettings[member],
+      turnId: taskId, signal: controller.signal, onEvent(event) {
+        if (event.turnId !== taskId || event.member !== member || !['tool_start', 'tool_end'].includes(event.type)) return;
+        const callId = event.payload?.callId;
+        if (!callId) return;
+        if (event.type === 'tool_start') started.add(callId);
+        else if (started.has(callId)) completed.add(callId);
+        appendEvent(current.id, event, MEETING_DATA_ROOT);
+      } });
+    if (controller.signal.aborted) throw new Error('核验已中止');
+    const report = extractStructuredJson(outcome.text, 18000);
+    if (!report || typeof report.conclusion !== 'string' || !report.conclusion.trim()) throw new Error('无有效回报');
+    const evidence = typeof report.evidence === 'string' ? report.evidence.trim().slice(0, 5000) : '';
+    recordClaimVerificationResult(current.id, taskId, { result: {
+      conclusion: report.conclusion.slice(0, 4000), evidence, matched: completed.has(report.callId),
+      matchRequested: Boolean(report.callId),
+      status: !evidence ? '无证据回报' : report.kind === 'decision' ? '待你决定' :
+        report.kind === 'review' ? '待人工复核' : '已回报观察，待核实',
+    } }, MEETING_DATA_ROOT);
+  } catch (error) {
+    recordClaimVerificationResult(current.id, taskId, { result: {
+      status: '核验未完成', conclusion: controller.signal.aborted ? '核验已中止' : '未获得有效回报，可重新发起',
+    } }, MEETING_DATA_ROOT);
+  } finally {
+    activeAborts.delete(run);
+    activeTaskMembers.delete(member);
+    runningVerifications.delete(taskId);
+    reservation.release();
+    broadcast('claim-update', { meetingId: current.id });
+    broadcastStatus();
+    pumpTaskInbox();
+  }
 }
 
 async function executeBlindRound(stage, question, parentRoundId = null) {
@@ -1343,6 +1401,63 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, getPublicState());
     }
 
+    if (url.pathname === '/api/claim-verifications' && ['GET', 'POST'].includes(req.method)) {
+      if (req.method === 'POST' && (!req.headers['content-type']?.startsWith('application/json') ||
+          (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host))) {
+        return sendJson(res, 403, { error: '请从本机圆桌发起核验' });
+      }
+      const body = req.method === 'POST' ? await readJsonBody(req) : null;
+      if ((body?.meetingId ?? url.searchParams.get('meetingId')) !== meeting.id) {
+        return sendJson(res, 409, { error: '会议已切换' });
+      }
+      const history = claimHistory(meeting.id, MEETING_DATA_ROOT);
+      if (!body) return sendJson(res, 200, { ...history, running: [...runningVerifications] });
+      if (meeting.ended || meeting.recovery?.chainOk === false) return sendJson(res, 409, { error: '会议已结束或只读' });
+      const existing = history.latest.find(item => item.claimId === body.claimId);
+      if (body.action === 'revise') {
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!existing || existing.version !== body.version || !text || text.length > 6000) {
+          return sendJson(res, 409, { error: '判断已变化或新原文无效' });
+        }
+        if (text !== existing.text) {
+          persistMeeting();
+          appendEvent(meeting.id, { type: 'claim_revision', payload: { claimId: existing.claimId, messageId: existing.messageId,
+            offset: existing.offset, text, version: existing.version + 1 } }, MEETING_DATA_ROOT);
+          broadcast('claim-update', { meetingId: meeting.id });
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      const message = meeting.messages.find(item => item.id === body.messageId);
+      const text = existing?.text ?? body.text;
+      if (typeof text !== 'string' || !text.trim() || text.length > 6000 || !message ||
+          (existing ? existing.messageId !== body.messageId || existing.version !== body.version :
+          !Number.isSafeInteger(body.offset) || body.offset < 0 || message.text.slice(body.offset, body.offset + text.length) !== text)) {
+        return sendJson(res, 409, { error: '请从当前发言选择要核验的原话，最多 6000 字' });
+      }
+      const member = body.member;
+      if (!meeting.activeMembers.includes(member) || !MEMBERS[member]?.available) return sendJson(res, 400, { error: '执行成员不可用' });
+      const claimId = existing?.claimId ?? createHash('sha256').update(JSON.stringify([message.id, body.offset, text])).digest('hex');
+      const version = existing?.version ?? 1;
+      const previous = history.requests.findLast(item => item.claimId === claimId && item.version === version &&
+        (runningVerifications.has(item.taskId) || (item.result && item.result.status !== '核验未完成')));
+      if (previous) return sendJson(res, 200, { taskId: previous.taskId });
+      if (!existing && history.latest.some(item => item.claimId === claimId && item.version !== 1)) {
+        return sendJson(res, 409, { error: '该判断已有新版，请从核验记录发起' });
+      }
+      if (taskStatus().activeSpeakers.includes(member)) return sendJson(res, 409, { error: '该成员正在发言，请选择空闲成员' });
+      const taskId = randomUUID();
+      const reservation = reservations.reserve({ recipient: member, taskId, role: 'reviewer' });
+      if (reservation.conflict) return sendJson(res, 409, { error: '该成员忙，请稍后重试' });
+      const snapshot = { claimId, version, text, taskId, messageId: message.id, offset: existing?.offset ?? body.offset, member };
+      try {
+        persistMeeting();
+        requestClaimVerification(meeting.id, snapshot, MEETING_DATA_ROOT);
+      } catch (error) { reservation.release(); throw error; }
+      void verifyClaim(snapshot, meeting, reservation).catch(() => broadcast('notice', { text: '核验回报未能保存，请查看核验记录' }));
+      broadcast('claim-update', { meetingId: meeting.id });
+      return sendJson(res, 202, { taskId });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/meeting/tasks/dispatch') {
       const { meetingId, taskId, retry } = await readJsonBody(req);
       const { status, body } = await dispatchTask({ meetingId, taskId, retry });
@@ -1475,11 +1590,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 409, { error: '当前有成员正在发言，发言期间已锁定成员顺序' });
       }
       persistMeeting();
-      let topicNotice = null;
+      const configChanges = [];
       if (typeof body.topic === 'string') {
         const nextTopic = body.topic.trim() || meeting.automaticTopic;
         if (nextTopic !== meeting.topic && nextTopic !== meeting.automaticTopic) {
-          topicNotice = `用户把议题改为：${nextTopic}`;
+          configChanges.push(`用户把议题改为：${nextTopic}`);
         }
         meeting.topic = nextTopic;
       }
@@ -1500,25 +1615,30 @@ const server = http.createServer(async (req, res) => {
       if (body.memberSettings && typeof body.memberSettings === 'object') {
         for (const [m, cfg] of Object.entries(body.memberSettings)) {
           if (meeting.memberSettings[m] && cfg && typeof cfg === 'object') {
+            const before = { ...meeting.memberSettings[m] };
             if (typeof cfg.model === 'string' && cfg.model.trim()) meeting.memberSettings[m].model = cfg.model.trim();
             if (typeof cfg.effort === 'string' && cfg.effort.trim()) meeting.memberSettings[m].effort = cfg.effort.trim();
+            const next = meeting.memberSettings[m];
+            const changed = [];
+            if (next.model !== before.model) changed.push('模型 ' + before.model + ' → ' + next.model);
+            if (next.effort !== before.effort) changed.push('思考强度 ' + before.effort + ' → ' + next.effort);
+            if (changed.length) configChanges.push(m + ' · ' + changed.join('，') + '。从该成员下一次调用生效。');
           }
         }
       }
       let topicNoticeMsg = null;
-      if (topicNotice) {
+      if (configChanges.length) {
         meeting.turnSeq += 1;
         topicNoticeMsg = {
           id: `m-${Date.now()}-${meeting.turnSeq}`,
           speaker: '系统',
-          text: topicNotice,
+          text: configChanges.join('\n'),
           isPass: false,
           system: true,
           ts: new Date().toISOString(),
         };
         meeting.messages.push(topicNoticeMsg);
         meeting.dirty = true;
-        broadcast('message', topicNoticeMsg);
       }
       appendEvent(meeting.id, {
         type: 'meeting_config',
@@ -1526,8 +1646,25 @@ const server = http.createServer(async (req, res) => {
           ? { ...meetingMetadata(meeting), topicNotice: topicNoticeMsg }
           : meetingMetadata(meeting),
       }, MEETING_DATA_ROOT);
+      if (topicNoticeMsg) broadcast('message', topicNoticeMsg);
       broadcast('config', getPublicState());
       return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/decision-cards/confirm') {
+      const { meetingId, messageId } = await readJsonBody(req);
+      if (meeting.id !== meetingId || meeting.ended) return sendJson(res, 409, { error: '会议已切换或结束' });
+      if (!meeting.messages.some(message => message.id === messageId)) return sendJson(res, 404, { error: '找不到原发言' });
+      let confirmation = meeting.decisionConfirmations.find(item => item.messageId === messageId);
+      if (!confirmation) {
+        persistMeeting();
+        confirmation = { messageId, ts: new Date().toISOString() };
+        appendEvent(meeting.id, { type: 'decision_confirmed', payload: confirmation }, MEETING_DATA_ROOT);
+        meeting.decisionConfirmations.push(confirmation);
+        meeting.dirty = true;
+        broadcast('decision-confirmed', { meetingId, confirmation });
+      }
+      return sendJson(res, 200, confirmation);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/user/message') {
@@ -1593,7 +1730,7 @@ const server = http.createServer(async (req, res) => {
       if (revised && meeting.activeMembers.filter(member => MEMBERS[member]?.available).length < 2) {
         return sendJson(res, 409, { error: '重新盲答至少需要两位可用成员。' });
       }
-      const decision = { branchIds: shortlist, selectedId: selectedId || null, constraint: revised || null };
+      const decision = { branchIds: shortlist, selectedId: selectedId || null, constraint: revised || null, confirmedAt: new Date().toISOString() };
       appendEvent(meeting.id, { type: 'blind_decision', payload: { roundId, decision } }, MEETING_DATA_ROOT);
       meeting.blindProposal = { ...round, decision };
       meeting.dirty = true;
@@ -1693,7 +1830,6 @@ server.listen(requestedPort, '127.0.0.1', () => {
   if (DATA_DIR && path.basename(path.dirname(DATA_DIR)) === '.rooms') {
     fs.writeFileSync(path.join(DATA_DIR, '.room-port.json'), JSON.stringify({ port: addr.port }));
   }
-
   const url = `http://127.0.0.1:${addr.port}`;
   console.log(`[roundtable] AI 圆桌自由讨论沙龙 v3 已启动: ${url}`);
   if (autoExitOnClose) {

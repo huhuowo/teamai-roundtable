@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 圆桌厅堂</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 圆桌厅堂</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2327211d'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23dec097'/%3E%3Cpath d='M13 4h6M13 28h6M4 13v6M28 13v6' stroke='%23dec097' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 * { box-sizing: border-box; }
 body { margin: 0; background: #27211d; color: #f0e5cf; font: 16px/1.6 "Microsoft YaHei", system-ui, sans-serif; }
 main { max-width: 960px; margin: clamp(2rem,7vh,6rem) auto; padding: 0 clamp(16px,4vw,48px); }
 header { border-bottom: 3px solid #b18a5a; padding-bottom: 1.3rem; }
-header form { margin-top: 1rem; }
+#lobby-tools { margin-top: 1.25rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .85rem 1.5rem; }
+#create { gap: .65rem; }
+#tidy { background: transparent; color: #eac89e; }
+@media (max-width: 32rem) {
+  #lobby-tools { align-items: stretch; }
+  button, input, .actions summary { min-height: 44px; }
+  #tidy:not([hidden]) { flex-basis: 100%; }
+}
 .room, .actions, form, .history-header { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
 .room, .history-header { justify-content: space-between; }
 h1, h2, h3, p { margin: 0; }
@@ -28,7 +35,10 @@ input[type=number] { width: 4rem; }
 small, .room p, .record p { color: #d1bea5; }
 .actions { gap: .65rem; }
 .more { position: relative; }
-.more button { position: absolute; right: 0; z-index: 1; white-space: nowrap; }
+.more > summary { font-size: .875rem; line-height: 1.5; padding: .5rem .65rem; }
+@media (pointer: coarse), (max-width: 32rem) { .more > summary { min-height: 44px; min-width: 44px; padding-block: .7rem; } }
+.more[open] { display: flex; flex-wrap: wrap; gap: .4rem; }
+.more button { display: block; margin-top: .3rem; }
 summary, a { color: #eac89e; }
 .record h3 { margin: .3rem 0; }
 .record .actions { margin-top: .7rem; }
@@ -42,17 +52,31 @@ button:disabled { opacity: .6; }
   @keyframes appear { from { opacity: .25; transform: translateY(3px); } }
 }
 </style></head><body><main>
-<header><h1>圆桌厅堂</h1><form id="create"><label>桌数 <input id="count" type="number" min="1" max="50" value="1" required></label><button class="primary">新建圆桌</button></form></header>
+<header><h1>圆桌厅堂</h1><div id="lobby-tools"><form id="create"><label>桌数 <input id="count" type="number" min="1" max="50" value="1" required></label><button class="primary">新建圆桌</button></form><button id="tidy" type="button" hidden>收起空闲旧桌</button></div></header>
 <p id="status" role="status"></p><section id="rooms" aria-label="圆桌列表"></section>
 <details id="archive" hidden><summary>收起的旧桌</summary><div id="oldRooms"></div></details>
 <section id="history" hidden><div class="history-header"><h2 id="historyTitle" tabindex="-1">历史会议</h2><button id="hideHistory">收起</button></div>
-<input id="search" type="search" aria-label="搜索历史会议" placeholder="搜索议题、末句或会议编号"><p><small>拍板仅统计按钮确认。聊天里直接说出的选择不会自动计入。</small></p><div id="records"></div></section>
+<input id="search" type="search" aria-label="搜索历史会议" placeholder="搜索议题、末句或会议编号"><p><small>拍板仅统计按钮确认。聊天里直接说出的选择不会自动计入。</small></p><button id="showHiddenRecords" type="button" hidden></button><div id="records"></div></section>
 </main><script type="module">
 const $ = id => document.getElementById(id);
 const status = $('status');
 let records = [];
 let historyRoom;
+let viewingHidden = false;
+function hiddenKey(id) { return 'roundtable:hidden:' + historyRoom + ':' + id; }
+$('showHiddenRecords').onclick = () => { viewingHidden = !viewingHidden; showHistory(); };
 let requestVersion = 0;
+let refreshVersion = 0;
+let idleRooms = [];
+
+function enterRoom(entry, fragment = '') {
+  const form = document.createElement('form');
+  form.method = 'post';
+  form.action = '/enter/' + encodeURIComponent(entry.id) + fragment;
+  document.body.append(form);
+  form.submit();
+  form.remove();
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -79,7 +103,13 @@ function action(label, callback) {
 }
 function showHistory() {
   const search = $('search').value.trim().toLowerCase();
-  const rows = records.filter(r => [r.topic,r.last,r.id].join(' ').toLowerCase().includes(search));
+  const hiddenCount = records.filter(r => localStorage.getItem(hiddenKey(r.id)) === '1').length;
+  if (!hiddenCount) viewingHidden = false;
+  const toggle = $('showHiddenRecords');
+  toggle.hidden = !hiddenCount;
+  toggle.textContent = viewingHidden ? '返回历史列表' : '已收起的会议（' + hiddenCount + '）';
+  const rows = records.filter(r => (localStorage.getItem(hiddenKey(r.id)) === '1') === viewingHidden &&
+    [r.topic,r.last,r.id].join(' ').toLowerCase().includes(search));
   $('records').replaceChildren(...rows.map(record => {
     const row = element('article', '', 'record');
     const when = record.createdAt ? new Date(record.createdAt).toLocaleString() : '';
@@ -99,7 +129,11 @@ function showHistory() {
       const result = await request('/continue?' + query,'POST');
       location.assign(result.url);
     });
-    const nav = element('div','','actions'); nav.append(read,save,resume); row.append(nav); return row;
+    const nav = element('div','','actions'); nav.append(read,save,resume,action(viewingHidden ? '恢复显示' : '在此浏览器收起', () => {
+      if (viewingHidden) localStorage.removeItem(hiddenKey(record.id));
+      else localStorage.setItem(hiddenKey(record.id), '1');
+      showHistory();
+    })); row.append(nav); return row;
   }));
   if (!rows.length) $('records').append(element('p',search ? '没有匹配的会议' : '这张桌还没有历史会议'));
 }
@@ -110,11 +144,15 @@ async function openHistory(entry) {
   $('records').textContent = '正在读取…';
   const result = await request('/history?' + new URLSearchParams({room:entry.id}));
   if (version !== requestVersion) return;
-  historyRoom = entry.id; records = result; $('search').value = ''; showHistory();
+  historyRoom = entry.id; viewingHidden = false; records = result; $('search').value = ''; showHistory();
   $('historyTitle').focus();
 }
 async function refresh() {
+  const version = ++refreshVersion;
   const entries = await request('/rooms');
+  if (version !== refreshVersion) return;
+  idleRooms = entries.filter(e => e.id !== 'main' && !e.archived && e.status === '可进入');
+  $('tidy').hidden = !idleRooms.length;
   const visible = [], archived = [];
   for (const entry of entries) {
     const row = element('article','','room');
@@ -122,6 +160,7 @@ async function refresh() {
     label.append(element('small',entry.status),element('h2',entry.label));
     if (entry.topic) label.append(element('p',entry.topic));
     const enter = action('进入',async () => {
+      if (entry.status === '可进入') return enterRoom(entry);
       const result = await request('/activate/' + encodeURIComponent(entry.id),'POST');
       if (result.status === 'missing') location.assign(result.url);
       else status.textContent = '已选中' + entry.label;
@@ -131,7 +170,7 @@ async function refresh() {
     controls.append(enter, action('历史',() => openHistory(entry)));
     if (entry.status !== '可进入') {
       const menu = element('details','','more');
-      menu.append(element('summary','更多'),action('关闭房间',async () => {
+      menu.append(element('summary','更多'),action('改会议标题', () => enterRoom(entry, '#edit-topic')),action('关闭房间',async () => {
         if (!confirm('关闭' + entry.label + '的服务？发言和纪要会保留。')) return;
         await request('/close/' + encodeURIComponent(entry.id),'POST');
         status.textContent='已请求关闭' + entry.label;
@@ -152,6 +191,18 @@ async function refresh() {
   $('oldRooms').replaceChildren(...archived);
   $('archive').hidden = archived.length === 0;
 }
+$('tidy').onclick = async () => {
+  const selected = idleRooms.slice();
+  if (!selected.length || !confirm('收起 ' + selected.length + ' 张已关闭的桌？可以从「收起的旧桌」找回。')) return;
+  $('tidy').disabled = true;
+  try {
+    const results = await Promise.allSettled(selected.map(entry => request('/archive/' + encodeURIComponent(entry.id), 'POST')));
+    const count = results.filter(item => item.status === 'fulfilled').length;
+    status.textContent = '已收起 ' + count + ' 张旧桌。' + (count < selected.length ? '部分房间状态已变化，请查看列表。' : '');
+    await refresh();
+    if (count && $('tidy').hidden && !$('archive').hidden) $('archive').querySelector('summary').focus();
+  } finally { $('tidy').disabled = false; }
+};
 $('search').oninput = showHistory;
 $('hideHistory').onclick = () => { ++requestVersion; $('history').hidden=true; };
 $('create').onsubmit = async event => {
