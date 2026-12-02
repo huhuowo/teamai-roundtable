@@ -126,7 +126,7 @@ const server = http.createServer(async (req,res) => {
         try {
           const record = historyRecord(path.dirname(folder),e.name);
           const last = record.messages.findLast(m => m.speaker !== '系统' && m.text?.trim());
-          return { id:e.name, topic:record.topic, createdAt:record.createdAt, last:last?.text.slice(0,100) || '' };
+          return { id:e.name, topic:record.topic, metrics:record.metrics, createdAt:record.createdAt, last:last?.text.slice(0,100) || '' };
         } catch(error) { return {id:e.name,topic:'记录无法读取',error:error.message}; }
       });
       rows.sort((a,b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));

@@ -105,7 +105,7 @@ export function restoreMeeting(id, root, emptyMeeting) {
       const transition = event.payload.submission || event.payload.reviewDecision;
       const task = state.tasks.find(card => card.id === transition.id);
       if (task) {
-        const next = applyTaskEvent(task, transition, state.activeMembers);
+        const next = applyTaskEvent(task, transition, state.activeMembers, { replay: true });
         state.tasks = state.tasks.map(card => card === task ? next : card);
       }
     }

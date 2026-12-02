@@ -587,7 +587,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
     appendEvent(meetingId, { type: 'inbox_ack', payload: { msgId: turnId, turnId } }, MEETING_DATA_ROOT);
     broadcastStatus({ startedAt: Date.now() });
     const instruction = role === 'executor'
-      ? '执行指定任务。仅可修改 workspaceRoot 下 writablePaths 列出的文件。列表为空时只读。完成后请仅回复 JSON 对象 {"status":"submitted","evidence":"实际完成的操作、测试结果和可核对的证据"}。需要用户操作且尚未修改暂存文件时，回复 {"status":"awaiting_user","userAction":{"instruction":"用户要做什么与完成标准"}}，如需核对公开 GitHub main，可在 userAction 加 "verification":{"kind":"github_main","owner":"账号","repo":"仓库","commit":"完整提交号"}。其他未完成情况回复 {"status":"incomplete","evidence":"当前进度和阻塞"}。不要使用 Markdown 围栏。'
+      ? '执行指定任务。仅可修改 workspaceRoot 下 writablePaths 列出的文件。列表为空时只读。完成后请仅回复 JSON 对象 {"status":"submitted","evidence":{"changes":"变动摘要","verification":"实际检查与输出，未运行请说明","entry":"可打开的 URL 或 Markdown 文件链接","risks":"风险或未验证项"}}。需要用户操作且尚未修改暂存文件时，回复 {"status":"awaiting_user","userAction":{"instruction":"用户要做什么与完成标准"}}，如需核对公开 GitHub main，可在 userAction 加 "verification":{"kind":"github_main","owner":"账号","repo":"仓库","commit":"完整提交号"}。其他未完成情况回复 {"status":"incomplete","evidence":"当前进度和阻塞"}。不要使用 Markdown 围栏。'
       : '只读检查证据，按验收条件给出通过或退回判断。完成后请仅回复 JSON 对象 {"decision":"accept","reason":"核对通过的依据"} 或 {"decision":"return","reason":"退回原因与需补充项"}。不要使用 Markdown 围栏。';
     const modelDelivery = staging ? { ...delivery, workspaceRoot: staging.filesDir } : delivery;
     if (role === 'reviewer' && taskRecord.staging) {

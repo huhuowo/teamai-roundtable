@@ -23,7 +23,7 @@ const runner = [
   'export async function runMemberTurn({ member }) {',
   '  if (member === "agentC") return {text: JSON.stringify({decision:"accept",reason:"checked"})};',
   '  while (!existsSync(process.env.ROUNDTABLE_TEST_GATE)) await new Promise(resolve => setTimeout(resolve, 30));',
-  '  return {text: JSON.stringify({status:"submitted",evidence:"evidence for " + member})};',
+  '  return {text: JSON.stringify({status:"submitted",evidence:{changes:"evidence for " + member,verification:"fixture passed",entry:"https://example.org",risks:"fixture only"}})};',
   '}',
 ].join('\n');
 const loader = [
@@ -89,7 +89,7 @@ try {
     if (completed.meeting.tasks.every(card => card.status === 'accepted')) break;
     await new Promise(resolve => setTimeout(resolve, 30));
   } while (Date.now() < deadline);
-  assert.deepEqual(completed.meeting.tasks.map(card => [card.status, card.evidence]), [
+  assert.deepEqual(completed.meeting.tasks.map(card => [card.status, card.evidence.changes]), [
     ['accepted', 'evidence for agentA'], ['accepted', 'evidence for agentB'],
   ]);
   const reviews = readEvents(meetingId, root).filter(event => event.member === 'agentC' &&

@@ -5,7 +5,13 @@ import { loadContextSnapshot } from './context-snapshot.mjs';
 // 上下文快照目录：每场会议一个，避免跨场清理误删（agentD 2026-11-30 提醒）
 export const contextSnapshotDir = (meetingsRoot, meetingId) => path.join(meetingsRoot, meetingId, 'context-snapshots');
 
-export function applyTaskEvent(task, event, memberIds) {
+const evidenceKeys = ['changes', 'verification', 'entry', 'risks'];
+function structuredEvidence(value) {
+  return value && evidenceKeys.every(key => typeof value[key] === 'string' &&
+    value[key].trim() && value[key].length <= 1600);
+}
+
+export function applyTaskEvent(task, event, memberIds, { replay = false } = {}) {
   const { action, actor } = event;
   if (action === 'create' || action === 'assign') {
     const { executor, reviewer } = event.assignment ?? {};
@@ -33,7 +39,10 @@ export function applyTaskEvent(task, event, memberIds) {
     return { ...task, assignment, revision: task.revision + 1, dispatchId: currentDispatchId(task) };
   }
   if (action === 'submit' && task && actor === task.assignment.executor &&
-      ['assigned', 'returned'].includes(task.status) && event.evidence?.trim()) {
+      ['assigned', 'returned'].includes(task.status)) {
+    if (!structuredEvidence(event.evidence) && !(replay && typeof event.evidence === 'string' && event.evidence.trim())) {
+      throw new Error('交付须填写变动摘要、验证输出、入口和风险，每项不超过 1600 字');
+    }
     if (event.dispatchId !== currentDispatchId(task)) throw new Error('Unavailable task dispatch');
     if (task.stageWrites && task.writablePaths.length && !event.staging) throw new Error('暂存任务缺少运行器登记的改动清单');
     return { ...task, revision: task.revision + 1, dispatchId: currentDispatchId(task),
@@ -67,7 +76,7 @@ export function applyTaskEvent(task, event, memberIds) {
         ...(task.hardChecks?.length ? { hardCheckResults: event.hardCheckResults } : {}) };
     }
     if (action === 'return' && event.reason?.trim()) {
-      return { ...next, status: 'returned', dispatchId: next.revision, review: { actor, reason: event.reason.trim() },
+      return { ...next, status: 'returned', reworkCount: (task.reworkCount ?? 0) + 1, dispatchId: next.revision, review: { actor, reason: event.reason.trim() },
         ...(event.hardCheckResults ? { hardCheckResults: event.hardCheckResults } : {}) };
     }
   }
@@ -126,10 +135,9 @@ export function taskSubmissionFromResult(task, delivery, text) {
     return userAction ? { action: 'await_user', id: task.id, actor: delivery.recipient,
       revision: task.revision, dispatchId: delivery.dispatchId, userAction } : null;
   }
-  if (!result || result.status !== 'submitted' || typeof result.evidence !== 'string' ||
-      !result.evidence.trim() || result.evidence.length > 4000) return null;
+  if (!result || result.status !== 'submitted' || !structuredEvidence(result.evidence)) return null;
   return { action: 'submit', id: task.id, actor: delivery.recipient,
-    dispatchId: delivery.dispatchId, evidence: result.evidence.trim() };
+    dispatchId: delivery.dispatchId, evidence: Object.fromEntries(evidenceKeys.map(key => [key, result.evidence[key].trim()])) };
 }
 
 function parseUserAction(value) {

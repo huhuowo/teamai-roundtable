@@ -11,13 +11,17 @@ export function historyRecord(root, id) {
   if (!start) throw new Error('缺少会议开始记录');
   const meta = { ...start.payload };
   const messages = [];
+  const blindRounds = new Set(), selectedRounds = new Set(), confirmedMessages = new Set();
   for (const { type, payload } of events) {
+    if (type === 'blind_reveal' && payload.stage === 'proposal' && payload.roundId) blindRounds.add(payload.roundId);
+    if (type === 'blind_decision' && payload.decision?.selectedId) selectedRounds.add(payload.roundId);
+    if (type === 'decision_confirmed') confirmedMessages.add(payload.messageId);
     if (type === 'meeting_config') Object.assign(meta, payload);
     if (['user_message', 'final', 'note'].includes(type) && payload.message) messages.push(payload.message);
     if (type === 'meeting_config' && payload.topicNotice) messages.push(payload.topicNotice);
     if (type === 'blind_reveal' || type === 'history_import') messages.push(...payload.messages);
   }
-  return { id, topic: meta.topic, createdAt: meta.createdAt || start.ts, meta, messages };
+  return { id, topic: meta.topic, createdAt: meta.createdAt || start.ts, meta, messages, metrics: { blindRounds:blindRounds.size, selectedRounds:selectedRounds.size, confirmedMessages:confirmedMessages.size } };
 }
 
 export function historyMarkdown(record) {

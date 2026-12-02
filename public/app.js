@@ -432,6 +432,7 @@ function renderTaskCards() {
   const key = JSON.stringify([meetingId, activeMembers, tasks]);
   if (key === taskSnapshot) return;
   taskSnapshot = key;
+  const evidenceLabels = { changes:'变动摘要', verification:'验证输出', entry:'交付入口', risks:'风险或未验证项' };
   const cards = $('taskCards');
   cards.replaceChildren();
   const add = (parent, tag, text) => {
@@ -510,7 +511,22 @@ function renderTaskCards() {
       add(card, 'p', '硬门禁 ' + label + ' · ' + check.path + ' · 目标 ' + check.sha256 +
         (result?.actual ? ' · 实测 ' + result.actual : ''));
     }
-    if (task.evidence) add(card, 'p', '交付证据：' + task.evidence);
+    if (task.reworkCount) add(card, 'p', '已退回 ' + task.reworkCount + ' 次');
+    if (typeof task.evidence === 'string') add(card, 'p', '交付证据：' + task.evidence);
+    else if (task.evidence) {
+      for (const [key, label] of Object.entries(evidenceLabels)) {
+        add(card, 'strong', label);
+        const value = task.evidence[key];
+        const line = add(card, 'p', value);
+        if (key === 'entry') {
+          if (/^https?:\/\/[^\s]+$/i.test(value)) {
+            const link = document.createElement('a');
+            link.textContent = value; link.href = value; link.target = '_blank'; link.rel = 'noopener noreferrer';
+            line.replaceChildren(link);
+          } else line.innerHTML = renderMarkdown(value, { meetingId });
+        }
+      }
+    }
     if (task.review?.reason) add(card, 'p', (task.status === 'returned' ? '退回理由：' : '验收理由：') + task.review.reason);
     if (task.staging) {
       add(card, 'p', '暂存改动：' + (task.staging.changes.map(change => change.kind + ' ' + change.rel).join('、') || '无'));
@@ -570,8 +586,9 @@ function renderTaskCards() {
       button(card, '记录验收通过', () => makeBody('accept', { actor: task.assignment.reviewer }));
       button(card, '记录退回', () => makeBody('return', { actor: task.assignment.reviewer, reason: reason.value }));
     } else {
-      const evidence = field(card, '交付证据', 'input');
-      button(card, '记录交付', () => makeBody('submit', { actor: task.assignment.executor, evidence: evidence.value }));
+      const fields = Object.entries(evidenceLabels).map(([key, label]) => [key, field(card, label, 'textarea')]);
+      button(card, '记录交付', () => makeBody('submit', { actor: task.assignment.executor,
+        evidence: Object.fromEntries(fields.map(([key, input]) => [key, input.value.trim()])) }));
     }
   }
 }
