@@ -7,6 +7,11 @@ const $ = (id) => document.getElementById(id);
 const AVATAR_URLS = { '用户': '/avatars/user.jpg' };
 const avatarUrl = (name) => AVATAR_URLS[name] || state?.members?.[name]?.avatar || null;
 
+const modeToggle = $('modeToggle');
+modeToggle.addEventListener('click', () => {
+  modeToggle.setAttribute('aria-expanded', String(modeToggle.getAttribute('aria-expanded') !== 'true'));
+});
+
 const sidebarToggle = $('sidebarToggle');
 sidebarToggle.addEventListener('click', () => {
   const expanded = sidebarToggle.getAttribute('aria-expanded') === 'true';

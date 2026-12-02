@@ -104,7 +104,8 @@
 
     <footer class="composer">
       <div class="composer-top">
-        <div class="btn-row wrap">
+        <button id="modeToggle" class="btn" type="button" aria-controls="discussionModes" aria-expanded="false">讨论方式</button>
+        <div id="discussionModes" class="btn-row wrap">
           <button id="parallelBtn" class="btn" title="全员同步独立作答">并发齐答</button>
           <details class="same-topic">
             <summary class="btn">同题</summary>
@@ -128,8 +129,8 @@
           </select>
           <input id="customStepsInput" class="input-sm hidden" type="number" min="1" max="100" value="9" />
           <button id="autoBtn" class="btn primary">开始自由讨论</button>
-          <button id="stopBtn" class="btn danger" disabled>暂停 / 中断</button>
         </div>
+        <button id="stopBtn" class="btn danger" disabled>暂停 / 中断</button>
       </div>
       <div class="composer-row">
         <button id="composerUploadBtn" class="btn" type="button" title="上传图片或文档到本场材料包（不自动唤醒席位）">📎</button>
