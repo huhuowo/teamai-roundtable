@@ -116,12 +116,17 @@ body { display: flex; overflow: hidden; }
 }
 .btn {
   font: inherit; font-size: var(--type-body); font-weight: 500; padding: 7px 12px; border-radius: 8px;
-  border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; transition: all 0.15s;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
 }
-.btn:hover:not(:disabled) { background: var(--surface-soft); }
-.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.btn-sm { font-size: 0.8125rem; padding: 5px 10px; border-radius: 7px; }
+.btn:hover:not(:disabled) { background: var(--surface-soft); border-color: #cbd5e1; }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn[aria-busy="true"] { cursor: progress; }
 .btn.primary { background: var(--primary); color: var(--surface); border-color: var(--primary); }
-.btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
+.btn.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .btn.danger { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
 .btn.danger:hover:not(:disabled) { background: var(--danger-hover); }
 
@@ -285,14 +290,99 @@ body { display: flex; overflow: hidden; }
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline;
   gap: 12px; padding: 6px 0; border-top: 1px dashed var(--border);
 }
-/* 发言下的操作：降权成淡色文字，不抢正文；悬停/聚焦再加深 */
-.message-tools { margin-top: 6px; display: flex; gap: 4px; flex-wrap: wrap; }
-.decision-action, .message-tools > button { color: var(--muted); background: transparent; border: 0; border-radius: 4px; padding: 2px 6px; font: inherit; font-size: var(--type-caption); cursor: pointer; }
-.decision-action:hover, .message-tools > button:hover { color: var(--primary-hover); background: var(--surface-soft); }
-.decision-action[data-saved] { color: var(--success-text); background: transparent; cursor: default; }
-.decision-action:focus-visible, .message-tools > button:focus-visible { outline: 2px solid var(--primary-hover); outline-offset: 1px; }
+/* 发言下的操作：带轻微轮廓与按压反馈，字号清晰且不抢正文 */
+.message-tools {
+  margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border);
+  display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+}
+.decision-action, .message-tools > button, .tool-chip {
+  color: var(--muted); background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 10px; font: inherit; font-size: 0.8125rem; line-height: 1.35; cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.08s ease;
+}
+.decision-action:hover, .message-tools > button:hover, .tool-chip:hover {
+  color: var(--primary-hover); background: var(--primary-soft); border-color: var(--primary-border);
+}
+.decision-action:active, .message-tools > button:active, .tool-chip:active { transform: translateY(1px); }
+.tool-chip.is-open { color: var(--primary-hover); background: var(--primary-soft); border-color: var(--primary); }
+.decision-action[data-saved] { color: var(--success-text); background: var(--success-soft); border-color: #a7f3d0; cursor: default; }
+.decision-action:focus-visible, .message-tools > button:focus-visible, .tool-chip:focus-visible { outline: 2px solid var(--primary-hover); outline-offset: 2px; }
 @media (pointer: coarse) {
-  .decision-action, .message-tools > button, .decision-spotlight a { min-height: 44px; display: inline-flex; align-items: center; }
+  .decision-action, .message-tools > button, .tool-chip, .decision-spotlight a { min-height: 44px; display: inline-flex; align-items: center; }
+}
+
+/* 核验派发表单与核验结果卡片：独立边界、消除原生 blockquote 错位、状态色清晰区分 */
+.claim-form {
+  flex: 1 0 100%; width: 100%; margin-top: 8px; padding: 12px 14px;
+  background: var(--surface); border: 1px solid var(--primary-border); border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.06); display: flex; flex-direction: column; gap: 8px;
+}
+.claim-form-hint { margin: 0; font-size: 0.8125rem; color: var(--muted); font-weight: 500; }
+.claim-source {
+  width: 100%; font-size: var(--type-body); line-height: 1.55; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; resize: vertical;
+}
+.claim-form-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.claim-form-label { font-size: 0.8125rem; color: var(--muted); font-weight: 600; }
+.claim-select { font-size: 0.8125rem; padding: 5px 8px; border-radius: 7px; }
+
+.claim-list { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.claim-list[hidden] { display: none; }
+.claim-card {
+  background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--muted);
+  border-radius: 9px; overflow: hidden; font-size: var(--type-body); line-height: 1.55;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+.claim-card[data-tone="running"] { border-left-color: var(--primary); }
+.claim-card[data-tone="ok"] { border-left-color: var(--ok); }
+.claim-card[data-tone="warn"] { border-left-color: #d97706; }
+.claim-card[data-tone="fail"] { border-left-color: var(--danger); }
+
+.claim-summary {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px;
+  cursor: pointer; user-select: none; list-style: none; background: var(--bg);
+  transition: background-color 0.14s ease;
+}
+.claim-summary::-webkit-details-marker { display: none; }
+.claim-summary::before {
+  content: "▸"; font-size: 0.75rem; color: var(--muted); display: inline-block;
+  transition: transform 0.15s ease;
+}
+.claim-card[open] > .claim-summary::before { transform: rotate(90deg); }
+.claim-summary:hover { background: var(--surface-soft); }
+.claim-who { font-weight: 600; color: var(--text); font-size: var(--type-body); }
+.claim-badge {
+  margin-left: auto; font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+  background: var(--surface-soft); color: var(--muted); border: 1px solid var(--border);
+}
+.claim-card[data-tone="running"] .claim-badge { background: var(--primary-soft); color: var(--primary-hover); border-color: var(--primary-border); }
+.claim-card[data-tone="ok"] .claim-badge { background: var(--success-soft); color: var(--success-text); border-color: #a7f3d0; }
+.claim-card[data-tone="warn"] .claim-badge { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
+.claim-card[data-tone="fail"] .claim-badge { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
+
+.claim-body { padding: 10px 12px 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.claim-quote {
+  margin: 0; padding: 6px 10px; border-left: 3px solid var(--primary-border);
+  background: var(--bg); color: var(--muted); border-radius: 0 6px 6px 0;
+  font-size: 0.8125rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.claim-conclusion { margin: 0; font-weight: 600; color: var(--text); font-size: var(--type-body); overflow-wrap: anywhere; }
+.claim-evidence { margin: 0; color: var(--muted); font-size: var(--type-body); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.claim-newer { margin: 0; padding: 6px 8px; border-radius: 6px; background: var(--primary-soft); color: var(--text); font-size: 0.8125rem; }
+.claim-meta { font-size: 0.75rem; font-weight: 500; }
+.claim-meta.is-ok { color: var(--success-text); }
+.claim-meta.is-warn { color: var(--warn-text); }
+.claim-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+
+/* 同步优化：正文链接、拍板按钮、侧栏折叠盒区分度与反馈 */
+.msg-body a { color: var(--primary); text-decoration: underline; text-underline-offset: 2px; }
+.msg-body a:hover { color: var(--primary-hover); }
+.fold-box summary { padding: 2px 4px; border-radius: 6px; transition: background-color 0.14s ease; }
+.fold-box summary:hover { background: var(--surface-soft); }
+.decision-options button:hover:not(:disabled) { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-hover); }
+
+@media (prefers-reduced-motion: reduce) {
+  .btn, .tool-chip, .decision-action, .claim-summary::before, .dot.busy { transition: none !important; animation: none !important; }
 }
 .blind-decision-panel summary { cursor: pointer; }
 @media (max-width: 700px) {

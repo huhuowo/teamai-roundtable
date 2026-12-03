@@ -111,19 +111,33 @@ let claimData = { requests: [], latest: [], running: [] };
 let claimRead = 0;
 const claimControls = new WeakMap();
 
-function claimButton(label, action) {
-  const button = el('button', 'btn', label);
+function claimButton(label, action, { className = 'btn', busyLabel = '处理中…' } = {}) {
+  const button = el('button', className, label);
   button.type = 'button';
   button.onclick = async () => {
+    const original = button.textContent;
     button.disabled = true;
-    try { await action(); } catch (error) { showToast(error.message); }
-    finally { button.disabled = false; }
+    button.setAttribute('aria-busy', 'true');
+    if (busyLabel) button.textContent = busyLabel;
+    try { await action(button); } catch (error) { showToast(error.message); }
+    finally {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      if (button.textContent === busyLabel) button.textContent = original;
+    }
   };
   return button;
 }
 
+function claimStatusTone(status, pending) {
+  if (pending || /核验中/.test(status)) return 'running';
+  if (['已证实', '成立', '通过', '一致'].includes(status)) return 'ok';
+  if (/不成立|反驳|有误|失败|未完成|未收到/.test(status)) return 'fail';
+  return 'warn';
+}
+
 function verifierSelect() {
-  const select = el('select');
+  const select = el('select', 'select claim-select');
   select.setAttribute('aria-label', '核验执行人');
   for (const id of state.meeting.activeMembers) {
     if (state.members[id]?.available) select.add(new Option(id, id));
@@ -132,45 +146,67 @@ function verifierSelect() {
 }
 
 function renderClaimRows(container, rows) {
+  const expanded = new Set(Array.from(container.querySelectorAll('details[open]'), card => card.dataset.taskId));
   container.replaceChildren();
+  container.classList.toggle('claim-list', true);
+  container.hidden = !rows.length;
   for (const row of rows) {
     const latest = claimData.latest.find(claim => claim.claimId === row.claimId);
-    const details = el('details');
     const pending = claimData.running.includes(row.taskId);
     const status = row.result?.status || (pending ? '核验中' : '未收到回报');
-    details.append(el('summary', '', (row.member || '核验') + ' · v' + row.version + ' · ' + status));
-    details.append(el('blockquote', '', row.text || '旧记录未保存原话'));
+    const tone = claimStatusTone(status, pending);
+    const details = el('details', 'claim-card');
+    details.dataset.tone = tone;
+    details.dataset.taskId = row.taskId;
+    details.open = expanded.has(row.taskId);
+
+    const summary = el('summary', 'claim-summary');
+    summary.append(
+      el('span', 'claim-who', (row.member || '核验') + ' · v' + row.version),
+      el('span', 'claim-badge', status),
+    );
+    details.append(summary);
+
+    const body = el('div', 'claim-body');
+    body.append(el('blockquote', 'claim-quote', row.text || '旧记录未保存原话'));
     if (row.result) {
-      details.append(el('p', '', row.result.conclusion || '已收到回报'));
-      if (row.result.evidence) details.append(el('p', '', row.result.evidence));
-      if (row.result.matched) details.append(el('small', '', '工具调用记录已匹配'));
-      else if (row.result.matchRequested) details.append(el('small', '', '回执未对上执行记录'));
+      body.append(el('p', 'claim-conclusion', row.result.conclusion || '已收到回报'));
+      if (row.result.evidence) body.append(el('p', 'claim-evidence', '证据记录 · ' + row.result.evidence));
+      if (row.result.matched) body.append(el('div', 'claim-meta is-ok', '工具调用记录已匹配'));
+      else if (row.result.matchRequested) body.append(el('div', 'claim-meta is-warn', '回执未对上执行记录'));
+    } else if (pending) {
+      body.append(el('p', 'claim-evidence', '正在独立核验中，完成后会自动刷新结果…'));
     }
     if (latest && row.text && !state.meeting.ended) {
       const newer = latest.version > row.version;
       if (newer) {
         const checked = claimData.requests.some(item => item.claimId === row.claimId && item.version === latest.version);
-        details.append(el('p', '', '当前 v' + latest.version + (checked ? '（已有核验记录）' : '（待验）') + '：' + latest.text));
+        body.append(el('p', 'claim-newer', '当前 v' + latest.version + (checked ? '（已有核验记录）' : '（待验）') + '：' + latest.text));
       }
       const lastRequest = claimData.requests.filter(item => item.claimId === row.claimId).at(-1);
       if (lastRequest?.taskId === row.taskId) {
         const meetingId = state.meeting.id;
-        details.append(claimButton('修订判断', async () => {
+        const actions = el('div', 'claim-actions');
+        actions.append(claimButton('修订判断', async () => {
           const text = window.prompt('修改判断，旧版核验记录会保留', latest.text);
           if (!text?.trim() || text.trim() === latest.text) return;
           await api('/api/claim-verifications', { meetingId, action: 'revise', claimId: row.claimId, version: latest.version, text });
           await refreshClaims();
-        }));
+          showToast('已保存修订版本');
+        }, { className: 'btn btn-sm', busyLabel: '保存中…' }));
         if (newer || (!pending && (!row.result || row.result.status === '核验未完成'))) {
           const picker = verifierSelect();
-          details.append(picker, claimButton('核验当前版本', async () => {
+          actions.append(picker, claimButton('核验当前版本', async () => {
             await api('/api/claim-verifications', { meetingId, messageId: latest.messageId, claimId: latest.claimId,
               version: latest.version, member: picker.value });
             await refreshClaims();
-          }));
+            showToast('已派发给 ' + picker.value + ' 核验');
+          }, { className: 'btn btn-sm primary', busyLabel: '派发中…' }));
         }
+        body.append(actions);
       }
     }
+    details.append(body);
     container.append(details);
   }
 }
@@ -195,34 +231,59 @@ async function refreshClaims() {
 function attachClaimControls(bubble, msg) {
   if (!state?.claimVerificationAvailable || !msg.id || !msg.text?.trim() || msg.isPass || msg.system || !state?.meeting) return;
   const meetingId = state.meeting.id;
-  const tools = el('div', 'message-tools');
-  if (!state.meeting.ended) {
-    tools.append(claimButton('核验这段原话', async () => {
+  if (!state.meeting.ended && msg.speaker !== '用户') {
+    const tools = el('div', 'message-tools');
+    const trigger = claimButton('核验这段原话', async () => {
       const previous = claimControls.get(bubble);
-      if (previous?.isConnected) { previous.remove(); return; }
-      const form = el('div');
+      if (previous?.isConnected) {
+        previous.remove();
+        trigger.classList.remove('is-open');
+        trigger.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      const form = el('div', 'claim-form');
       claimControls.set(bubble, form);
-      const source = el('textarea');
+      trigger.classList.add('is-open');
+      trigger.setAttribute('aria-expanded', 'true');
+      const source = el('textarea', 'claim-source');
       source.value = msg.text;
       source.readOnly = true;
       source.rows = 4;
-      source.style.width = '100%';
       source.setAttribute('aria-label', '选择待核验原话');
       const picker = verifierSelect();
-      form.append(el('p', '', '选中要核验的原话，或直接核验整段。'), source, picker,
+      const closeBtn = el('button', 'btn btn-sm', '取消');
+      closeBtn.type = 'button';
+      closeBtn.onclick = () => {
+        form.remove();
+        trigger.classList.remove('is-open');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.focus();
+      };
+      const bar = el('div', 'claim-form-bar');
+      bar.append(
+        el('span', 'claim-form-label', '核验人'),
+        picker,
         claimButton('派发核验', async () => {
           const selected = source.selectionStart !== source.selectionEnd;
           const offset = selected ? source.selectionStart : 0;
           const text = selected ? source.value.slice(offset, source.selectionEnd) : source.value;
           await api('/api/claim-verifications', { meetingId, messageId: msg.id, member: picker.value, offset, text });
           form.remove();
+          trigger.classList.remove('is-open');
+        trigger.setAttribute('aria-expanded', 'false');
           await refreshClaims();
-        }));
+          showToast('已派发给 ' + picker.value + ' 核验');
+        }, { className: 'btn btn-sm primary', busyLabel: '派发中…' }),
+        closeBtn,
+      );
+      form.append(el('p', 'claim-form-hint', '划选要核验的句子，或直接核验整段原话：'), source, bar);
       tools.append(form);
-    }));
+    }, { className: 'tool-chip', busyLabel: '' });
+    trigger.setAttribute('aria-expanded', 'false');
+    tools.append(trigger);
     bubble.append(tools);
   }
-  const list = el('div');
+  const list = el('div', 'claim-list');
   list.dataset.claimMessage = msg.id;
   renderClaimRows(list, claimData.requests.filter(row => row.messageId === msg.id));
   bubble.append(list);
