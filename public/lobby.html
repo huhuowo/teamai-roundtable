@@ -1,13 +1,33 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 圆桌厅堂</title><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2327211d'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23dec097'/%3E%3Cpath d='M13 4h6M13 28h6M4 13v6M28 13v6' stroke='%23dec097' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
+:root {
+  --type-caption: .75rem;
+  --type-body: .875rem;
+  --type-heading: 1rem;
+  --type-title: 1.25rem;
+  --bg: #27211d;
+  --text: #eedfc9;
+  --rule: #b18a5a;
+  --link: #eac89e;
+  --border: #897561;
+  --control: #342b24;
+  --muted: #d1bea5;
+  --hover: #4a3c30;
+  --accent: #dec097;
+  --on-accent: #30261d;
+  --accent-hover: #f0d5af;
+  --divider: #655343;
+  --panel: #312923;
+}
+
 * { box-sizing: border-box; }
-body { margin: 0; background: #27211d; color: #f0e5cf; font: 16px/1.6 "Microsoft YaHei", system-ui, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--text); font: var(--type-heading)/1.6 "Microsoft YaHei", system-ui, sans-serif; }
 main { max-width: 960px; margin: clamp(2rem,7vh,6rem) auto; padding: 0 clamp(16px,4vw,48px); }
-header { border-bottom: 3px solid #b18a5a; padding-bottom: 1.3rem; }
+header { border-bottom: 3px solid var(--rule); padding-bottom: 1.3rem; }
 #lobby-tools { margin-top: 1.25rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .85rem 1.5rem; }
 #create { gap: .65rem; }
-#tidy { background: transparent; color: #eac89e; }
+#tidy { background: transparent; color: var(--link); }
 @media (max-width: 32rem) {
   #lobby-tools { align-items: stretch; }
   button, input, .actions summary { min-height: 44px; }
@@ -21,28 +41,29 @@ h1 { font-size: clamp(2rem,5vw,3.5rem); line-height: 1.15; letter-spacing: .12em
 input, button, summary, a { font: inherit; }
 button, input, summary { border-radius: 4px; padding: .35rem .8rem; }
 button, summary { cursor: pointer; }
-button, input { color: #eedfc9; border: 1px solid #897561; background: #342b24; }
-input::placeholder { color: #c6b59f; }
-button:hover, a:hover { background: #4a3c30; }
-:is(button,input,summary,a):focus-visible { outline: 3px solid #eac89e; outline-offset: 2px; }
-.primary, .enter { background: #dec097; color: #30261d; border-color: #dec097; }
-.primary:hover, .enter:hover { background: #f0d5af; }
+button, input { color: var(--text); border: 1px solid var(--border); background: var(--control); }
+input::placeholder { color: var(--muted); }
+button:hover, a:hover { background: var(--hover); }
+:is(button,input,summary,a):focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+.primary, .enter { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.primary:hover, .enter:hover { background: var(--accent-hover); }
 input[type=number] { width: 4rem; }
-.room, .record { border-bottom: 1px solid #655343; padding: 1.2rem 0; }
+.room, .record { border-bottom: 1px solid var(--divider); padding: 1.2rem 0; }
 .room-label { min-width: 0; flex: 1 1 12rem; }
-.room-label h2 { font-size: 2rem; }
+.room-label h2 { font-size: var(--type-title); }
 .room p, .record p { overflow-wrap: anywhere; }
-small, .room p, .record p { color: #d1bea5; }
+small { font-size: var(--type-caption); }
+small, .room p, .record p { color: var(--muted); }
 .actions { gap: .65rem; }
 .more { position: relative; }
-.more > summary { font-size: .875rem; line-height: 1.5; padding: .5rem .65rem; }
+.more > summary { font-size: var(--type-body); line-height: 1.5; padding: .5rem .65rem; }
 @media (pointer: coarse), (max-width: 32rem) { .more > summary { min-height: 44px; min-width: 44px; padding-block: .7rem; } }
 .more[open] { display: flex; flex-wrap: wrap; gap: .4rem; }
 .more button { display: block; margin-top: .3rem; }
-summary, a { color: #eac89e; }
-.record h3 { margin: .3rem 0; }
+summary, a { color: var(--link); }
+.record h3 { font-size: var(--type-heading); margin: .3rem 0; }
 .record .actions { margin-top: .7rem; }
-#history { margin-top: 2rem; padding: 1.25rem; border-left: 3px solid #b18a5a; background: #312923; }
+#history { margin-top: 2rem; padding: 1.25rem; border-left: 3px solid var(--rule); background: var(--panel); }
 #search { width: min(100%,30rem); margin-top: .8rem; }
 #status:empty { display: none; }
 #status { margin: .6rem 0; }
