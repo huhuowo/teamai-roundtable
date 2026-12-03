@@ -327,3 +327,11 @@ body { display: flex; overflow: hidden; }
 .pending-decision > strong { color: var(--primary-hover); }
 .decision-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .decision-options button { white-space: normal; text-align: start; overflow-wrap: anywhere; }
+
+.review-opening { align-self: flex-start; margin-top: auto; min-height: 44px; }
+.composer-row textarea.review-draft:not(:placeholder-shown) { min-height: clamp(5rem, 19vh, 10rem); line-height: 1.55; }
+@media (max-width: 600px) {
+  .composer-row:has(.review-draft:not(:placeholder-shown)) { display: grid; grid-template-columns: auto 1fr; }
+  .composer-row textarea.review-draft:not(:placeholder-shown) { grid-column: 1 / -1; grid-row: 1; width: 100%; }
+  .composer-row:has(.review-draft:not(:placeholder-shown)) .send-btn { justify-self: end; }
+}

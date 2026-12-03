@@ -367,6 +367,7 @@ function isPassMessage(msg) {
 }
 
 function appendMessage(msg) {
+  document.querySelector('.review-opening')?.remove();
   if (collectDecisionSource(msg)) renderDecisionSpotlight();
   const chat = $('chat');
   if (!chat) return;
@@ -864,6 +865,28 @@ function renderBlindDecision() {
   choices.append(choice, choose, constraint, reopen, status);
 }
 
+const reviewOpening = [
+  '请对照预期和实际结果，找出一个具体偏差。',
+  '核对需求、材料、工具输出和方案假设。原因还不确定时，提出一个能区分可能原因的小验证。',
+  '若需要换方案，比较一个适用的成熟做法；给出最小修正、验收条件，以及供另一位成员复核的证据。'
+].join('\n');
+
+function addReviewOpening(chat) {
+  const button = el('button', 'btn review-opening', '用返工复盘开场');
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    const input = $('msgInput');
+    if (!input.value.includes(reviewOpening)) {
+      input.value = input.value ? input.value + '\n\n' + reviewOpening : reviewOpening;
+    }
+    input.classList.add('review-draft');
+    input.focus();
+    input.setSelectionRange(0, 0);
+    input.scrollTop = 0;
+  });
+  chat.appendChild(button);
+}
+
 function renderMeetingTitle() {
   const topic = state.meeting?.topic || '';
   $('headerTopic').textContent = topic || '未命名会议';
@@ -893,6 +916,7 @@ function applyFullState(nextState) {
   const chat = $('chat');
   chat.innerHTML = '';
   draftNodes.clear();
+  if (!state.meeting?.messages?.length && !state.meeting?.ended && !state.busy && !state.meeting?.recovery?.drafts?.length) addReviewOpening(chat);
   unreadWhileScrolled = 0;
   // 系统提醒（如疑似卡住）按时间插进群聊；它们不在 messages 里，不会进成员提示词
   const notices = [...(state.meeting?.notices || [])].sort((a, b) => a.ts.localeCompare(b.ts));
