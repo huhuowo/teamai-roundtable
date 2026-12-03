@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([ValidateSet('status','start','restart','upgrade')][string]$Action='status')
+param([ValidateSet('status','start','restart','upgrade','doctor')][string]$Action='status')
 $ErrorActionPreference='Stop'
 $base=$PSScriptRoot
 $lobbyPort=if ($env:ROUNDTABLE_LOBBY_PORT) { [int]$env:ROUNDTABLE_LOBBY_PORT } else {3846}
@@ -28,6 +28,7 @@ function Wait-Free([int]$port) {
   foreach ($i in 1..20) { if (!(Listener $port)) {return}; Start-Sleep -Milliseconds 250 }
   throw "Port $port is still in use"
 }
+if ($Action -eq 'doctor') { & (Join-Path $base 'roundtable-doctor.ps1'); exit $LASTEXITCODE }
 $lobbyOwner=Listener $lobbyPort
 $roomOwner=Listener $mainPort
 if ($lobbyOwner) {$lp=LobbyProcess $lobbyOwner}
