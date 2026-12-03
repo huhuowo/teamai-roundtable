@@ -6,6 +6,7 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const suites = [
   'turn-timeout.test.mjs',
   'decision-request.test.mjs',
+  'decision-followup.test.mjs',
   'lobby-history.test.mjs',
   'progress-summary.test.mjs',
   'stuck-alerts.test.mjs',

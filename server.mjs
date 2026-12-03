@@ -11,7 +11,7 @@
  */
 
 import http from 'node:http';
-import { decisionRequest } from './decision-request.mjs';
+import { decisionRequest, pendingDecisionFollowup } from './decision-request.mjs';
 import { claimHistory, requestClaimVerification, recordClaimVerificationResult } from './claim-verification-events.mjs';
 import { TaskReservations } from './task-reservations.mjs';
 import { prepareStaging, diffStaging, commitStaging } from './card-staging.mjs';
@@ -124,7 +124,8 @@ let pendingDecisionReply = null;
 
 function continueAfterDecision() {
   if (!pendingDecisionReply || pendingDecisionReply.meetingId !== meeting.id ||
-      meeting.ended || shuttingDown || chatBusy() || !chatActiveMembers().length) return;
+      meeting.ended || shuttingDown || chatBusy() || !chatActiveMembers().length ||
+      meeting.recovery?.pendingTurns?.length) return;
   const { steps, untilDone } = pendingDecisionReply;
   pendingDecisionReply = null;
   runAutoDiscussion(steps, untilDone);
@@ -395,14 +396,14 @@ function pickNextSpeaker(roster = meeting.activeMembers) {
 
 let stoppedGeneration = 0;
 
-async function executeOneTurn(requestedSpeaker = null) {
+async function executeOneTurn(requestedSpeaker = null, { preservePendingDecision = false } = {}) {
   const generation = stoppedGeneration;
-  let next = { speaker: requestedSpeaker, priorDraft: '', seenThrough: 0 };
+  let next = { speaker: requestedSpeaker, priorDraft: '', seenThrough: 0, preservePendingDecision };
   while (next) {
     const result = await executeTurnAttempt(next);
     if (!result?.followUp) return result;
     if (generation !== stoppedGeneration) return null;
-    next = result.followUp;
+    next = { ...result.followUp, preservePendingDecision };
     if (!chatActiveMembers().includes(next.speaker)) {
       const speaker = pickNextSpeaker(chatActiveMembers());
       if (!speaker) throw new Error('当前没有空闲的参会成员');
@@ -416,7 +417,7 @@ function discussionTurnKind(messages, pendingUser = null) {
   return last?.speaker === '用户' && last.text?.startsWith('【工程】') ? 'engineering' : 'discussion';
 }
 
-async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough }) {
+async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough, preservePendingDecision = false }) {
   const speaker = requestedSpeaker || pickNextSpeaker();
   if (!speaker || !MEMBERS[speaker]?.available) {
     throw new Error('没有可用的参会成员');
@@ -438,7 +439,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
     const lastSeen = Math.max(meeting.lastSeenIndex[speaker] ?? 0, seenThrough);
     const cfg = meeting.memberSettings[speaker] || {};
     const snapshotMessages = meeting.messages.slice();
-    if (pendingDecisionReply?.meetingId === meeting.id &&
+    if (!preservePendingDecision && pendingDecisionReply?.meetingId === meeting.id &&
         snapshotMessages.some(message => message.id === pendingDecisionReply.messageId)) pendingDecisionReply = null;
     snapshotLen = snapshotMessages.length;
     const materials = await listMaterials({ meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId: meeting.id });
@@ -1434,8 +1435,12 @@ const server = http.createServer(async (req, res) => {
         appendEvent(meetingId, { type: 'meeting_resume', payload: {} }, MEETING_DATA_ROOT);
         restored.recovery = recoveryPlan(meetingId, MEETING_DATA_ROOT);
       }
+      const followup = restored.recovery.chainOk
+        ? pendingDecisionFollowup(readEvents(meetingId, MEETING_DATA_ROOT)) : null;
+      pendingDecisionReply = followup ? { meetingId, ...followup } : null;
       meeting = restored;
       broadcast('reset', getPublicState());
+      if (pendingDecisionReply) setImmediate(continueAfterDecision);
       return sendJson(res, 200, getPublicState());
     }
 
@@ -1453,7 +1458,7 @@ const server = http.createServer(async (req, res) => {
       }
       appendEvent(meeting.id, { type: 'interrupt', member: pending.member, turnId, payload: { reason: 'retry_requested' } }, MEETING_DATA_ROOT);
       meeting.recovery = recoveryPlan(meeting.id, MEETING_DATA_ROOT);
-      executeOneTurn(pending.member).catch(error => broadcast('error', { speaker: pending.member, message: error.message }));
+      executeOneTurn(pending.member, { preservePendingDecision: true }).catch(error => broadcast('error', { speaker: pending.member, message: error.message }));
       return sendJson(res, 202, { ok: true, speaker: pending.member });
     }
 
@@ -1762,7 +1767,7 @@ const server = http.createServer(async (req, res) => {
       const msg = { id: randomUUID(), speaker: '会议页', sourceType: '拍板回应', decisionResult: result,
         text: request.question + ' — ' + (result.selected ?? '继续讨论，尚未决定'), ts: new Date().toISOString() };
       persistMeeting();
-      appendEvent(meeting.id, { type: 'decision_resolved', payload: { message: msg } }, MEETING_DATA_ROOT);
+      appendEvent(meeting.id, { type: 'decision_resolved', payload: { message: msg, followup: { steps: steps || 1, untilDone: mode === 'until' } } }, MEETING_DATA_ROOT);
       meeting.turnSeq++;
       meeting.messages.push(msg);
       meeting.dirty = true;
