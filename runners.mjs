@@ -123,6 +123,7 @@ function readDeepSeekKeyInMemory(def) {
 }
 
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TIMEOUT_MS) || 600000;
+export const TASK_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TASK_TIMEOUT_MS) || 1500000;
 
 /**
  * 起子进程并收集输出。
@@ -725,10 +726,12 @@ export async function runMemberTurn({
   model = null,
   effort = null,
   signal,
-  timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  timeoutMs: explicitTimeoutMs = null,
+  turnKind = 'discussion',
   onEvent = null,
   turnId = null,
 }) {
+  const timeoutMs = explicitTimeoutMs ?? (turnKind === 'task' ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
   const started = Date.now();
   const def = MEMBERS[member];
   if (!def || !def.available) throw new Error(`暂不支持该成员: ${member}`);

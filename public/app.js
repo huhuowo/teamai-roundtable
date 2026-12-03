@@ -1249,9 +1249,13 @@ function bindUI() {
   });
 
   $('shutdownBtn').addEventListener('click', async () => {
-    if (!confirm('确定关闭本地圆桌服务吗？关闭后刷新会连接失败。')) return;
-    await api('/api/shutdown', {}).catch(() => {});
-    showToast('服务正在退出…');
+    if (!confirm('保留本场会议并退出服务？下次进入主桌后，可点「恢复该会议」继续。')) return;
+    try {
+      await api('/api/shutdown?keepRecoverable=1', {});
+      showToast('服务正在退出…');
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   $('parallelBtn').addEventListener('click', () => api('/api/turn/parallel', {}).catch((e) => showToast(e.message)));

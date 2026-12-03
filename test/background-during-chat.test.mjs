@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appendEvent } from '../eventlog.mjs';
+import { appendEvent, readEvents } from '../eventlog.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'roundtable-background-chat-'));
 const meetingId = 'background-during-chat-smoke';
@@ -22,8 +22,9 @@ const runner = [
   'export const createDefaultMemberSettings = () => ({});',
   'export const refreshCatalogIfDue = () => {};',
   'export const buildMeetingPrompt = () => "";',
-  'export async function runMemberTurn({ prompt }) {',
+  'export async function runMemberTurn({ prompt, turnKind }) {',
   '  if (prompt.includes("你收到了一张圆桌任务卡")) {',
+  '    if (turnKind !== "task") throw new Error("Task timeout policy not selected");',
   '    while (!existsSync(process.env.ROUNDTABLE_TEST_TASK_GATE)) await new Promise(resolve => setTimeout(resolve, 30));',
   '    return {text: JSON.stringify({status:"submitted",evidence:{changes:"background change",verification:"fixture passed",entry:"https://example.org",risks:"fixture only"}})};',
   '  }',
@@ -83,6 +84,8 @@ try {
   };
 
   await api('/api/meeting/recover', { meetingId });
+  await api('/api/meeting/recover', { meetingId }, 409);
+  assert.equal(readEvents(meetingId, root).filter(e => e.type === 'meeting_resume').length, 1);
   await api('/api/turn/step', { who: 'agentA' }, 202);
   await waitFor(snapshot => snapshot.activeSpeakers.includes('agentA'), 'chat turn to start');
 

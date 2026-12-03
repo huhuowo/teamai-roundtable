@@ -634,7 +634,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
     const prompt = ['你收到了一张圆桌任务卡。' + instruction, JSON.stringify(modelDelivery, null, 2)].join('\n\n');
     const result = await runMemberTurn({
       member, prompt, sessionId: null, model, effort, workingDirectory: staging?.filesDir,
-      signal: turn.signal, turnId: turn.turnId, onEvent: turn.capture,
+      signal: turn.signal, turnId: turn.turnId, onEvent: turn.capture, turnKind: 'task',
     });
     const currentTask = meeting.tasks.find(card => card.id === taskId);
     let submission = role === 'executor' ? taskSubmissionFromResult(currentTask, delivery, result.text) : null;
@@ -1389,9 +1389,8 @@ const server = http.createServer(async (req, res) => {
       }
       const restored = restoreMeeting(meetingId, MEETING_DATA_ROOT, createEmptyMeeting());
       if (!restored) return sendJson(res, 404, { error: '没有可恢复的会议' });
-      meeting = restored;
-      meeting.resumedAtCount = meeting.messages.length;
-      if (meeting.recovery.chainOk) {
+      restored.resumedAtCount = restored.messages.length;
+      if (restored.recovery.chainOk) {
         const events = readEvents(meetingId, MEETING_DATA_ROOT);
         const starts = new Set(events.filter(event => event.type === 'turn_start' && event.payload?.task?.inboxId).map(event => event.turnId));
         for (const entry of projectInbox(events).values()) {
@@ -1402,8 +1401,10 @@ const server = http.createServer(async (req, res) => {
             : { type: 'inbox_fail', payload: { msgId, reason: '服务在回合启动前重启，请重新派发' } };
           appendEvent(meetingId, event, MEETING_DATA_ROOT);
         }
-        meeting.recovery = recoveryPlan(meetingId, MEETING_DATA_ROOT);
+        appendEvent(meetingId, { type: 'meeting_resume', payload: {} }, MEETING_DATA_ROOT);
+        restored.recovery = recoveryPlan(meetingId, MEETING_DATA_ROOT);
       }
+      meeting = restored;
       broadcast('reset', getPublicState());
       return sendJson(res, 200, getPublicState());
     }
