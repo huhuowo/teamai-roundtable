@@ -11,6 +11,7 @@ const base = path.dirname(fileURLToPath(import.meta.url));
 const root = process.env.ROUNDTABLE_LOBBY_ROOT || base;
 const rooms = path.join(root, '.rooms');
 const port = Number(process.env.ROUNDTABLE_LOBBY_PORT || 3846);
+const mainPort = Number(process.env.ROUNDTABLE_MAIN_PORT || 3847);
 const origin = 'http://127.0.0.1:' + port;
 const launching = new Map();
 await fs.mkdir(rooms, { recursive: true });
@@ -21,7 +22,7 @@ function dataRoot(id) {
   return path.join(rooms, id);
 }
 async function live(id) {
-  let candidate = 3847;
+  let candidate = mainPort;
   const root = dataRoot(id);
   if (id !== 'main') {
     try { candidate = JSON.parse(await fs.readFile(path.join(root, '.room-port.json'), 'utf8')).port; }
@@ -51,7 +52,7 @@ async function openRoom(id) {
   if (current) return current.url;
   if (launching.has(id)) return launching.get(id);
   const job = (async () => {
-    const args = [path.join(base, 'server.mjs'), '--no-open', '--port', id === 'main' ? '3847' : '0'];
+    const args = [path.join(base, 'server.mjs'), '--no-open', '--port', id === 'main' ? String(mainPort) : '0'];
     if (id !== 'main' || root !== base) args.push('--data', root);
     const child = spawn(process.execPath, args, { cwd: base, detached: true, windowsHide: true, stdio: 'ignore' });
     let failure;
@@ -100,7 +101,7 @@ const server = http.createServer(async (req,res) => {
       if (!match) return reply(403,'text/plain','Forbidden');
       const senderPort = Number(match[1]);
       const roomDirs = await fs.readdir(rooms,{withFileTypes:true});
-      let known = senderPort === 3847;
+      let known = senderPort === mainPort;
       for (const dir of roomDirs) {
         if (known) break;
         if (!dir.isDirectory() || !/^(?:room-[a-z0-9_.-]+|[1-9][0-9]{0,4})$/i.test(dir.name)) continue;

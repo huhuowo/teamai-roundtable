@@ -38,6 +38,7 @@ import { MEMBERS, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn
 import { CONFIG } from './config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const entryHash = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');
 const execFileAsync = promisify(execFile);
 const BASELINE_TOOL = CONFIG.baselineTool;
 const PUBLIC_HTML = path.join(__dirname, 'public', 'index.html');
@@ -1216,6 +1217,12 @@ function openBrowser(url) {
 }
 
 const server = http.createServer(async (req, res) => {
+  const localPort = req.socket.localPort;
+  if (!['127.0.0.1:' + localPort, 'localhost:' + localPort].includes(req.headers.host)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden host');
+    return;
+  }
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   try {
@@ -1320,7 +1327,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/room-info') {
-      return sendJson(res, 200, { topic: meeting.topic, busy: taskStatus().busy, minutesDir: MINUTES_DIR });
+      return sendJson(res, 200, { topic: meeting.topic, busy: taskStatus().busy, minutesDir: MINUTES_DIR, entryHash });
     }
     if (req.method === 'GET' && url.pathname === '/api/state') {
       return sendJson(res, 200, getPublicState());
