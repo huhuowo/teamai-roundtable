@@ -543,6 +543,7 @@ function renderMembers() {
   }
 }
 
+let startupRecoveryCandidates = [];
 function renderRecoveryBanner(recoveryInfo, recoverableList = []) {
   const banner = $('recoveryBanner');
   if (!banner) return;
@@ -900,7 +901,8 @@ function applyFullState(nextState) {
   }
   chat.scrollTop = chat.scrollHeight;
   updateJumpLatestBtn();
-  renderRecoveryBanner(recInfo, []);
+  if (state.meeting?.persisted) startupRecoveryCandidates = [];
+  renderRecoveryBanner(recInfo, startupRecoveryCandidates);
   showEnded(state.meeting?.ended || null);
 }
 
@@ -1515,7 +1517,8 @@ async function init() {
     ? rec.recoverable
     : (rec.recoverable ? [rec.recoverable] : []);
   if (recList.length > 0 && !state?.meeting?.persisted) {
-    renderRecoveryBanner(state.meeting?.recovery || null, recList);
+    startupRecoveryCandidates = recList;
+    renderRecoveryBanner(state.meeting?.recovery || null, startupRecoveryCandidates);
   }
 }
 
