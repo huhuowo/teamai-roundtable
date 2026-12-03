@@ -437,7 +437,7 @@ function formatBoundedMessages(messages) {
   return { text: prefix + selected.join('\n\n'), omitted };
 }
 
-export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeMembers, messages, isResume, lastSeenIndex, mode = 'sequential', excludeMessageIds = null, stepInfo = null }) {
+export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeMembers, messages, isResume, lastSeenIndex, mode = 'sequential', excludeMessageIds = null, stepInfo = null, materials = [] }) {
   const isParallel = mode === 'parallel';
   const stepRemain = stepInfo ? stepInfo.total - stepInfo.index + 1 : 0;
   const stepLine = !stepInfo ? '' : [
@@ -456,6 +456,12 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
     ? '本场未设议题（用户留空）：自由聊，先回应用户本人，别把会议编号当成要讨论的题目。'
     : `本场议题：${topic}`;
 
+  const materialLines = materials.length ? [
+    '本场材料（用户上传，可直接读取下列本机路径）：',
+    ...materials.map(item => `- ${item.filename}：${item.localPath}`),
+    '需要引用时先读取原文，不要猜内容，也不要向用户要路径。',
+  ] : [];
+
   if (!isResume) {
     const bounded = formatBoundedMessages(messages);
     const transcript = bounded.text || '（尚无前置发言，由你开场）';
@@ -463,6 +469,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
       `你是「${member}」，正在参加本机「AI 圆桌自由讨论沙龙」（本场独立会议会话，不影响你平时的一对一主会话）。`,
       `本场参会成员：用户、${activeMembers.join('、')}。`,
       topicLine,
+      ...materialLines,
       '',
       '发言与文件边界规则：',
       `1. 保持你本人的语气、性格与独立判断，用自然中文直接发言，控制在 ${LEN_HINT}左右，观点鲜明、不客套、不复读别人原话。`,
@@ -495,6 +502,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
     deltaText,
     '',
     topicLine,
+    ...materialLines,
     '',
     decisionHint,
     resumeTail,

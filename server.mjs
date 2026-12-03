@@ -422,6 +422,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
     const cfg = meeting.memberSettings[speaker] || {};
     const snapshotMessages = meeting.messages.slice();
     snapshotLen = snapshotMessages.length;
+    const materials = await listMaterials({ meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId: meeting.id });
     let prompt = buildMeetingPrompt({
       member: speaker,
       topic: meeting.topic,
@@ -429,6 +430,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
       memberOrder: meeting.memberOrder,
       activeMembers: meeting.activeMembers,
       messages: snapshotMessages,
+      materials,
       isResume: Boolean(existingSession),
       lastSeenIndex: lastSeen,
       mode: 'sequential',
@@ -931,6 +933,7 @@ async function executeParallelRound(requestedMembers = null) {
   currentSpeaker = targets.join('、');
   const snapshotMessages = meeting.messages.slice();
   const snapshotLen = snapshotMessages.length;
+  const snapshotMaterials = await listMaterials({ meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId: meeting.id });
   const startedAt = Date.now();
   broadcastStatus({ startedAt });
   broadcast('notice', { text: `已发起并发齐答（${targets.join('、')} 同步独立作答，互不偷看本轮回答）` });
@@ -950,6 +953,7 @@ async function executeParallelRound(requestedMembers = null) {
         automaticTopic: meeting.automaticTopic,
         activeMembers: meeting.activeMembers,
         messages: snapshotMessages,
+        materials: snapshotMaterials,
         isResume: Boolean(existingSession),
         lastSeenIndex: lastSeen,
         mode: 'parallel',
