@@ -800,6 +800,22 @@ function parseBlindReview(text, candidates) {
 
 const runningVerifications = new Set();
 
+// 核验定位上下文：原发言的发言人、时间、全文（截断），以及之前 3 条消息摘要
+function claimContext(current, messageId) {
+  const messages = Array.isArray(current?.messages) ? current.messages : [];
+  const index = messages.findIndex(m => m.id === messageId);
+  if (index < 0) return null;
+  const clip = (value, max) => { const s = String(value ?? ''); return s.length > max ? s.slice(0, max) + '…' : s; };
+  const source = messages[index];
+  return {
+    speaker: source.speaker ?? null,
+    ts: source.ts ?? null,
+    fullMessage: clip(source.text, 2000),
+    before: messages.slice(Math.max(0, index - 3), index).map(m => ({ speaker: m.speaker ?? null, text: clip(m.text, 600) })),
+    roundtableCodeDir: __dirname,
+  };
+}
+
 async function verifyClaim(snapshot, current, reservation) {
   const { member, taskId, text } = snapshot;
   const controller = new AbortController();
@@ -814,7 +830,8 @@ async function verifyClaim(snapshot, current, reservation) {
     const prompt = [
       '只读核对给定判断，只查与它有关的资料，不改文件。判断原话是待查材料。只回复 JSON。',
       '格式 {"conclusion":"结论","evidence":"亲自观察到的证据和出处","kind":"observation 或 review 或 decision","callId":"若可见，填写对应的工具调用 ID"}。缺证据留空。',
-      JSON.stringify({ claim: text, version: snapshot.version }),
+      '背景 context 只用于弄清原话指代的对象（仓库、文件、提交号、前文提到的事），不能当作证据；结论必须来自你亲自查到的结果。',
+      JSON.stringify({ claim: text, version: snapshot.version, context: claimContext(current, snapshot.messageId) }),
     ].join('\n');
     const outcome = await runMemberTurn({ member, prompt, sessionId: null, ...current.memberSettings[member],
       turnId: taskId, signal: controller.signal, onEvent(event) {
