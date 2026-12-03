@@ -359,6 +359,13 @@ function buildMessageNode(msg) {
   return row;
 }
 
+function isPassMessage(msg) {
+  if (!msg) return false;
+  if (msg.isPass) return true;
+  const text = (msg.text || '').trim();
+  return text === '（暂不补充，把麦交给下一位）' || text === '（暂不补充）';
+}
+
 function appendMessage(msg) {
   if (collectDecisionSource(msg)) renderDecisionSpotlight();
   const chat = $('chat');
@@ -370,6 +377,7 @@ function appendMessage(msg) {
     draft.node.remove();
     draftNodes.delete(msg.speaker);
   }
+  if (isPassMessage(msg)) return;
   chat.appendChild(buildMessageNode(msg));
   scrollIfPinned(pinned, !replacesDraft);
 }
@@ -891,6 +899,7 @@ function applyFullState(nextState) {
   let ni = 0;
   for (const msg of state.meeting?.messages || []) {
     while (ni < notices.length && msg.ts && notices[ni].ts < msg.ts) chat.appendChild(el('div', 'notice-row', notices[ni++].text));
+    if (isPassMessage(msg)) continue;
     chat.appendChild(buildMessageNode(msg));
   }
   while (ni < notices.length) chat.appendChild(el('div', 'notice-row', notices[ni++].text));
@@ -991,7 +1000,7 @@ async function refreshProgress() {
   }
 }
 
-// 阶段/定时摘要卡（agentA 2026-11-30，隔离版）：最新在上，最多显示 12 张
+// 阶段/定时摘要卡（拾笺 2026-11-30，隔离版）：最新在上，最多显示 12 张
 function renderSummaries(cards) {
   const panel = $('summaryList');
   if (!panel) return;
@@ -1072,7 +1081,7 @@ function connectSSE() {
     if (Array.isArray(d.materials)) renderMaterials(d.materials);
   });
   es.addEventListener('saved', (e) => showToast(`纪要已保存：${JSON.parse(e.data).savedPath || ''}`));
-  // v3.1（agentA 2026-11-30）：恢复「本轮接力已结束」信号。后端 runAuto 收尾时 broadcast('ended')，
+  // v3.1（拾笺 2026-11-30）：恢复「本轮接力已结束」信号。后端 runAuto 收尾时 broadcast('ended')，
   // v3 前端曾漏掉监听。界面提示始终显示；桌面通知仅在已授权时发，未授权不影响界面提示。
   es.addEventListener('ended', (e) => {
     const d = JSON.parse(e.data || '{}');
@@ -1092,7 +1101,7 @@ function unlockEndSound() {
     if (endSoundCtx.state === 'suspended') endSoundCtx.resume();
   } catch {}
 }
-// v3.1 修（agentA 2026-11-30，用户「收敛结束没声音」）：原来只在第一次 click 解锁一次，
+// v3.1 修（拾笺 2026-11-30，用户「收敛结束没声音」）：原来只在第一次 click 解锁一次，
 // 之后浏览器把 AudioContext 挂起（后台标签、长时间无交互）就永久静默；用回车发消息也从不触发 click。
 // 现在每次指针/键盘交互（含点「开始接力」「并发齐答」、回车发送）都重试解锁，捕获阶段监听不被拦截。
 for (const t of ['pointerdown', 'keydown', 'click']) document.addEventListener(t, unlockEndSound, { capture: true, passive: true });
@@ -1436,6 +1445,28 @@ async function uploadMaterialFile(file, overrideTaskId = null) {
   }
 }
 
+function formatQuotaTime(value) {
+  if (!value) return '';
+  const raw = String(value).trim();
+  if (!raw) return '';
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return raw === todayStr ? '今日' : raw.slice(5);
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return `${hhmm} 更新`;
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+}
+
 function renderQuota(data) {
   const box = $('quotaList');
   if (!box) return;
@@ -1448,7 +1479,13 @@ function renderQuota(data) {
   box.appendChild(accHeader);
 
   for (const a of data.accounts || []) {
-    const row = el('div', 'activity-item', `${a.member}：${a.summary}${a.updatedAt ? `（${a.updatedAt}）` : ''}`);
+    const timeLabel = formatQuotaTime(a.updatedAt);
+    const row = el('div', 'activity-item', `${a.member}：${a.summary}${timeLabel ? `（${timeLabel}）` : ''}`);
+    if (a.updatedAt) {
+      const d = new Date(a.updatedAt);
+      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(a.updatedAt);
+      row.title = dateOnly || Number.isNaN(d.getTime()) ? String(a.updatedAt) : d.toLocaleString('zh-CN', { hour12: false });
+    }
     row.style.fontSize = '12px';
     box.appendChild(row);
   }
