@@ -880,7 +880,11 @@ function applyFullState(nextState) {
   renderTaskActions();
   renderBlindDecision();
   renderMeetingTitle();
-  $('meetingIdTag').textContent = state.meeting?.id || '';
+  const id = state.meeting?.id || '';
+  const tag = $('meetingIdTag');
+  tag.querySelector('.id-prefix').textContent = id.slice(0, 8);
+  tag.querySelector('.id-rest').textContent = id.slice(8);
+  tag.title = id;
   renderMembers();
 
   const chat = $('chat');

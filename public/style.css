@@ -245,6 +245,13 @@ body { display: flex; overflow: hidden; }
   .stage { width: 100%; min-height: 0; }
   .chat-stream { min-height: 0; padding-inline: 12px; }
   .topbar, .composer { padding-inline: 12px; }
+  .topbar { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-content: center; }
+  .header-left { display: contents; }
+  .header-topic { grid-column: 1 / -1; }
+  .meeting-id-tag { white-space: nowrap; }
+  .meeting-id-tag .id-rest { display: none; }
+  .status-bar { justify-self: end; max-width: 100%; }
+
   .composer-row textarea, .member-controls select { min-width: 0; }
   .recovery-banner { flex-wrap: wrap; margin-inline: 12px; }
 }
