@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const suites = [
+  'decision-request.test.mjs',
   'lobby-history.test.mjs',
   'progress-summary.test.mjs',
   'stuck-alerts.test.mjs',
@@ -12,6 +13,8 @@ const suites = [
   'context-flow.test.mjs',
   'context-snapshot.test.mjs',
   'materials-race.test.mjs',
+  'live-config.test.mjs',
+  'background-during-chat.test.mjs',
   'concurrent-dispatch.test.mjs',
 ];
 

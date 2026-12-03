@@ -451,6 +451,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
     ? '本轮为【并发齐答模式】：你与其他参会成员正在同一时刻独立作答，彼此看不到对方本轮的回答。请直接给出你自己的独立判断，无需客套。'
     : `这是顺序自由讨论，你可以直接回应、补充、反驳前面的某条发言，也可以用 ${(activeMembers?.length ? activeMembers : Object.keys(MEMBERS)).map(id => '@' + id).join(' / ')} 点名下一位接话。`;
   const topicIsAuto = !topic || (Boolean(automaticTopic) && topic === automaticTopic);
+  const decisionHint = '仅当确需用户选路线，在发言末尾另起一段，首行写「请你拍板：」加具体问题，随后每行以 A.、B.（可加 C.）开头写选项和后果。普通建议、示例和已授权工作不用请求拍板。';
   const topicLine = topicIsAuto
     ? '本场未设议题（用户留空）：自由聊，先回应用户本人，别把会议编号当成要讨论的题目。'
     : `本场议题：${topic}`;
@@ -469,6 +470,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
       '3. 如果你觉得前面已经说透、此刻没有新观点需要补充，请只回复 `[PASS]`。',
       '4. 权限与协作底线：本场会议已开放接近完全权限（可读写文件、查资料、跑命令与脚本验证）。平时纯讨论直接发言即可；需要查证或用户让你动手改文件、跑测试、写共享目录时可以直接执行并汇报路径与结果。仍须守住底线：绝不外泄凭据/密钥/私聊，不越界改动他人私有工作区，修改共享目录公共文件前注意对齐避免覆盖。',
       '',
+      decisionHint,
       '当前群聊记录：',
       transcript,
       '',
@@ -494,6 +496,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
     '',
     topicLine,
     '',
+    decisionHint,
     resumeTail,
   ].join('\n');
 }

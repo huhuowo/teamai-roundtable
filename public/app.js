@@ -229,17 +229,10 @@ function attachClaimControls(bubble, msg) {
 }
 
 const decisionSources = new Map();
-const confirmations = new Map();
-
 function collectDecisionSource(msg) {
   if (!msg.id || !msg.text?.trim() || msg.system || msg.isPass) return false;
-  const legacy = /^确认决策卡 #(\S+)$/.exec(msg.text.trim());
-  if (legacy && msg.speaker === '用户') {
-    confirmations.set(legacy[1], msg);
-    return true;
-  }
   decisionSources.set(msg.id, msg);
-  return confirmations.has(msg.id);
+  return Boolean(msg.decisionRequest || msg.decisionResult);
 }
 
 let decisionViewKey = null;
@@ -247,19 +240,17 @@ function renderDecisionSpotlight() {
   const panel = $('decisionSpotlight');
   const round = state?.meeting?.blindProposal;
   const chosen = round?.candidates?.find(candidate => candidate.id === round.decision?.selectedId);
-  const entries = [...confirmations].flatMap(([id, confirmation]) => {
-    const msg = decisionSources.get(id);
-    if (!msg) return [];
-    const lines = msg.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    const title = lines.find(line => /^(?:我(?:们)?(?:决定|建议|提议)|决定|决议|就按|定了|采用)/.test(line)) || lines[0];
-    return [{ title, link: '#chat-msg-' + encodeURIComponent(id), label: '查看原话与依据', at: confirmation.ts || msg.ts }];
-  });
+  renderPendingDecision();
+  const entries = [...decisionSources.values()].filter(m => m.decisionResult?.selected).map(m => ({
+    title: m.decisionResult.selected, link: '#chat-msg-' + encodeURIComponent(m.decisionResult.messageId),
+    label: '看原话', at: m.ts,
+  }));
   if (chosen) {
     const title = chosen.text.split(/\r?\n/).find(line => line.trim())?.trim() || chosen.id;
     entries.push({ title, link: '#blindDecisionPanel', label: '已选 ' + chosen.id + ' · 查看评审', at: round.decision.confirmedAt });
   }
   entries.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
-  const key = JSON.stringify(entries);
+  const key = JSON.stringify([state.meeting?.id, entries]);
   if (decisionViewKey === key) return;
   decisionViewKey = key;
   const wasOpen = panel.querySelector('details')?.open;
@@ -297,40 +288,46 @@ function renderDecisionSpotlight() {
   panel.scrollTop = scroll;
 }
 
-function markDecisionSaved(button) {
-  button.textContent = '✓ 已记为决定';
-  button.disabled = true;
-  button.dataset.saved = 'true';
-}
-
-function addDecisionAction(head, msg) {
-  if (!state.meeting || state.meeting.ended || !Array.isArray(state.meeting.decisionConfirmations)
-    || !decisionSources.has(msg.id)) return;
-  const button = el('button', 'decision-action', '记为决定');
-  button.type = 'button';
-  button.dataset.decisionMessage = msg.id;
-  button.setAttribute('aria-live', 'polite');
-  if (confirmations.has(msg.id)) markDecisionSaved(button);
-  button.addEventListener('click', async () => {
-    button.disabled = true;
-    button.textContent = '正在保存…';
-    const meetingId = state.meeting.id;
-    try {
-      const record = await api('/api/decision-cards/confirm', { meetingId, messageId: msg.id });
-      if (state.meeting.id === meetingId) {
-        confirmations.set(msg.id, record);
-        markDecisionSaved(button);
-        renderDecisionSpotlight();
-      }
-    } catch (error) {
-      if (!confirmations.has(msg.id)) {
-        button.textContent = '保存失败 · 重试';
-        button.disabled = false;
+let pendingViewKey = null;
+function renderPendingDecision() {
+  const panel = $('pendingDecision');
+  const messages = [...decisionSources.values()];
+  const resolved = new Set(messages.map(msg => msg.decisionResult?.messageId).filter(Boolean));
+  const pending = messages.filter(msg => msg.decisionRequest && !resolved.has(msg.id));
+  const msg = pending[0];
+  const meetingId = state.meeting?.id;
+  const key = JSON.stringify([meetingId, pending.map(m => m.id), Boolean(state.meeting?.ended), state.meeting?.recovery?.chainOk]);
+  if (pendingViewKey === key) return;
+  pendingViewKey = key;
+  panel.replaceChildren();
+  panel.hidden = !msg || state.meeting.ended || state.meeting.recovery?.chainOk === false;
+  if (panel.hidden) return;
+  const request = msg.decisionRequest;
+  const source = el('a', '', msg.speaker + '的原话');
+  source.href = '#chat-msg-' + encodeURIComponent(msg.id);
+  const label = pending.length > 1 ? '待你拍板（' + pending.length + '）' : '待你拍板';
+  panel.append(el('strong', '', label), el('div', '', request.question), source);
+  const controls = el('div', 'decision-options');
+  const choices = [...request.options, '继续讨论'];
+  choices.forEach((text, i) => {
+    const button = el('button', 'btn', text);
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      for (const child of controls.children) child.disabled = true;
+      try {
+        const result = await api('/api/decisions/resolve', { meetingId, messageId: msg.id, choice: i < request.options.length ? i : null });
+        if (state.meeting?.id === meetingId) {
+          collectDecisionSource(result);
+          renderDecisionSpotlight();
+        }
+      } catch (error) {
         showToast(error.message);
+        for (const child of controls.children) child.disabled = false;
       }
-    }
+    });
+    controls.append(button);
   });
-  head.append(button);
+  panel.append(controls);
 }
 
 function buildMessageNode(msg) {
@@ -352,7 +349,6 @@ function buildMessageNode(msg) {
   if (msg.interrupt) head.appendChild(el('span', 'pill interrupt', '插话断点'));
   if (msg.sourceType) head.appendChild(el('span', 'pill source', msg.sourceType));
   if (msg.time) head.appendChild(el('span', 'msg-time', msg.time));
-  addDecisionAction(head, msg);
   bubble.appendChild(head);
 
   const body = el('div', 'msg-body');
@@ -870,8 +866,6 @@ function applyFullState(nextState) {
   if (state?.meeting?.id !== nextState.meeting?.id) claimData = { requests: [], latest: [], running: [] };
   state = nextState;
   decisionSources.clear();
-  confirmations.clear();
-  for (const item of state.meeting?.decisionConfirmations || []) confirmations.set(item.messageId, item);
   for (const msg of state.meeting?.messages || []) collectDecisionSource(msg);
   renderDecisionSpotlight();
   refreshClaims().catch(error => showToast(error.message));
@@ -916,6 +910,10 @@ function updateStatus(st) {
   const busy = Boolean(st?.busy || st?.running);
   if (dot) dot.classList.toggle('busy', busy);
   if (text) text.textContent = st?.text || (busy ? `${st.currentSpeaker || '成员'} 思考中…` : '就绪');
+  const memberTitle = $('memberSectionTitle');
+  if (memberTitle) memberTitle.textContent = st?.chatBusy
+    ? '参会成员（发言中可改 · 从下一棒生效）'
+    : '参会成员（拖拽调顺位 · 可切模型）';
   if ($('stopBtn')) $('stopBtn').disabled = !busy;
   $('blindProposeBtn').disabled = busy;
   $('blindReviewBtn').disabled = busy || !state?.meeting?.blindReviewAvailable;
@@ -1016,7 +1014,7 @@ function renderSummaries(cards) {
 function connectSSE() {
   const es = new EventSource('/api/events');
   es.addEventListener('claim-update', () => refreshClaims().catch(error => showToast(error.message)));
-  es.addEventListener('init', (e) => { const snapshot = JSON.parse(e.data); updateStatus(snapshot); trackProgress(Boolean(snapshot.busy)); showEnded(snapshot.meeting?.ended || null); });
+  es.addEventListener('init', (e) => { const snapshot = JSON.parse(e.data); applyFullState(snapshot); showEnded(snapshot.meeting?.ended || null); });
   es.addEventListener('status', (e) => { const status = JSON.parse(e.data); updateStatus(status); trackProgress(Boolean(status.busy || status.running)); });
   es.addEventListener('meeting_ended', (e) => showEnded(JSON.parse(e.data)));
   es.addEventListener('message', (e) => {
@@ -1041,15 +1039,6 @@ function connectSSE() {
     if (!e.data) return;
     const d = JSON.parse(e.data);
     appendNotice(`❌ ${d.speaker || '系统'}：${d.message || '执行出错'}`, true);
-  });
-  es.addEventListener('decision-confirmed', e => {
-    const { meetingId, confirmation } = JSON.parse(e.data);
-    if (state?.meeting?.id !== meetingId) return;
-    confirmations.set(confirmation.messageId, confirmation);
-    const message = document.getElementById('chat-msg-' + confirmation.messageId);
-    const button = message?.querySelector('[data-decision-message]');
-    if (button) markDecisionSaved(button);
-    renderDecisionSpotlight();
   });
   es.addEventListener('config', (e) => {
     const next = JSON.parse(e.data);

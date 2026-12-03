@@ -11,6 +11,7 @@
  */
 
 import http from 'node:http';
+import { decisionRequest } from './decision-request.mjs';
 import { claimHistory, requestClaimVerification, recordClaimVerificationResult } from './claim-verification-events.mjs';
 import { TaskReservations } from './task-reservations.mjs';
 import { prepareStaging, diffStaging, commitStaging } from './card-staging.mjs';
@@ -112,6 +113,7 @@ function persistMeeting() {
 }
 let busy = false;
 let currentMode = null;       // 'sequential' | 'parallel' | null
+let currentChatTurn = null;
 let currentSpeaker = null;    // 单人发言时的名字，或并发时的拼接展示
 let activeSpeakers = [];      // 当前正在思考的成员数组
 let autoRemaining = 0;
@@ -137,8 +139,18 @@ const activeTaskMembers = new Set();
 
 function taskStatus() {
   const members = [...activeTaskMembers];
-  return { busy: busy || members.length > 0, currentMode: currentMode || (members.length ? 'task' : null),
+  return { busy: busy || members.length > 0, chatBusy: chatBusy(), currentMode: currentMode || (members.length ? 'task' : null),
     currentSpeaker: currentSpeaker || members.join('、') || null, activeSpeakers: [...activeSpeakers, ...members] };
+}
+
+// 聊天回合和后台任务各有一条运行线：任务占用某位成员时，其余成员仍可继续开会。
+function chatBusy() {
+  return busy || autoRemaining > 0;
+}
+
+function chatActiveMembers() {
+  return meeting.activeMembers.filter(member =>
+    MEMBERS[member]?.available && !activeTaskMembers.has(member));
 }
 
 function isTaskQueued(card) {
@@ -156,10 +168,13 @@ function enqueueTask(delivery, card, msgId) {
 }
 
 function pumpTaskInbox() {
-  if (busy || autoRemaining > 0 || shuttingDown || !inboxTickets.size) return;
+  if (shuttingDown || !inboxTickets.size) return;
   const { id } = meeting;
   const events = readEvents(id, MEETING_DATA_ROOT);
-  const idle = new Set(meeting.activeMembers.filter(member => !activeTaskMembers.has(member)));
+  const chatMembers = new Set(activeSpeakers);
+  if (currentSpeaker && meeting.activeMembers.includes(currentSpeaker)) chatMembers.add(currentSpeaker);
+  const idle = new Set(meeting.activeMembers.filter(member =>
+    !activeTaskMembers.has(member) && !chatMembers.has(member)));
   for (const event of planDeliveries(events, { idle })) {
     const msgId = event.payload.msgId;
     const ticket = inboxTickets.get(msgId);
@@ -203,7 +218,13 @@ function abortAllActive() {
   for (const turn of activeAborts) turn.cancel('user_or_shutdown');
 }
 
+function withDecisionRequest(message) {
+  const request = decisionRequest(message);
+  return request ? { ...message, decisionRequest: request } : message;
+}
+
 function broadcast(event, data) {
+  if (event === 'message') data = withDecisionRequest(data);
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of sseClients) {
     try { res.write(payload); } catch { sseClients.delete(res); }
@@ -257,7 +278,8 @@ function getPublicState() {
       activeMembers: meeting.activeMembers,
       memberSettings: meeting.memberSettings,
       tasks: meeting.tasks,
-      messages: meeting.messages,
+      messages: meeting.messages.map(withDecisionRequest),
+      decisionRequestsAvailable: true,
       decisionConfirmations: meeting.decisionConfirmations,
       blindReviewAvailable: Boolean(meeting.blindProposal && !meeting.blindProposal.reviewed),
       blindProposal: meeting.blindProposal,
@@ -328,8 +350,8 @@ function pickNextByOrder(active) {
   return active[0];
 }
 
-function pickNextSpeaker(consumePendingUser = true) {
-  const active = meeting.activeMembers;
+function pickNextSpeaker(consumePendingUser = true, roster = meeting.activeMembers) {
+  const active = roster.filter(member => MEMBERS[member]?.available);
   if (active.length === 0) return null;
   if (active.length === 1) return active[0];
 
@@ -369,6 +391,11 @@ async function executeOneTurn(requestedSpeaker = null) {
     if (!result?.followUp) return result;
     if (generation !== stoppedGeneration) return null;
     next = result.followUp;
+    if (!chatActiveMembers().includes(next.speaker)) {
+      const speaker = pickNextSpeaker(true, chatActiveMembers());
+      if (!speaker) throw new Error('当前没有空闲的参会成员');
+      next = { speaker, priorDraft: '', seenThrough: 0 };
+    }
   }
 }
 
@@ -387,6 +414,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
   try {
     persistMeeting();
     turn = beginRoundtableTurn({ meeting, member: speaker, root: MEETING_DATA_ROOT, publish: (event) => broadcast('turn-event', event) });
+    currentChatTurn = turn;
     activeAborts.add(turn);
     broadcastStatus({ startedAt: Date.now() });
     const existingSession = meeting.sessions[speaker] || null;
@@ -496,6 +524,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
     turn?.settle('error');
     throw error;
   } finally {
+    currentChatTurn = null;
     activeAborts.delete(turn);
     busy = false;
     currentMode = null;
@@ -711,7 +740,7 @@ async function dispatchTask({ meetingId, taskId, retry }) {
 }
 
 async function dispatchAutomaticReview(meetingId, card, generation) {
-  const ready = () => !busy && meeting.id === meetingId && generation === stoppedGeneration &&
+  const ready = () => meeting.id === meetingId && generation === stoppedGeneration &&
     meeting.tasks.includes(card) && (!meeting.recovery || meeting.recovery.chainOk) &&
     meeting.activeMembers.includes(card.assignment.reviewer) && MEMBERS[card.assignment.reviewer]?.available;
   if (!ready()) return;
@@ -889,11 +918,11 @@ async function executeBlindRound(stage, question, parentRoundId = null) {
 async function executeParallelRound(requestedMembers = null) {
   const targets = (Array.isArray(requestedMembers) && requestedMembers.length > 0
     ? requestedMembers
-    : meeting.activeMembers
-  ).filter((m) => MEMBERS[m]?.available);
+    : chatActiveMembers()
+  ).filter(member => MEMBERS[member]?.available && !activeTaskMembers.has(member));
 
   if (targets.length === 0) {
-    throw new Error('没有可用的参会成员');
+    throw new Error('没有空闲的参会成员');
   }
 
   busy = true;
@@ -982,6 +1011,7 @@ async function executeParallelRound(requestedMembers = null) {
       }
       return null;
     } finally {
+
       activeAborts.delete(turn);
       activeSpeakers = activeSpeakers.filter((s) => s !== speaker);
       currentSpeaker = activeSpeakers.length > 0 ? activeSpeakers.join('、') : null;
@@ -1005,29 +1035,34 @@ async function runAutoDiscussion(steps, untilDone = false) {
   autoUntilDone = Boolean(untilDone);
   autoRemaining = autoUntilDone ? 100 : Math.max(1, Math.min(100, Number(steps) || 8));
   autoTotal = autoRemaining;
-  let consecutivePasses = 0;
+  const pausedMembers = new Set();
   let used = 0;
   let reason = 'steps';
   broadcastStatus();
 
   while (autoRemaining > 0) {
-    const speaker = pickNextSpeaker();
+    const roster = chatActiveMembers();
+    const speaker = pickNextSpeaker(true, roster);
     if (!speaker) break;
     try {
       const msg = await executeOneTurn(speaker);
       used += 1;
       if (autoRemaining === 0) { reason = 'stopped'; break; } // 用户中途暂停
       autoRemaining -= 1;
+      const currentRoster = new Set(chatActiveMembers());
+      for (const member of pausedMembers) {
+        if (!currentRoster.has(member)) pausedMembers.delete(member);
+      }
       if (msg.isPass) {
-        consecutivePasses += 1;
-        if (consecutivePasses >= meeting.activeMembers.length) {
+        pausedMembers.add(msg.speaker);
+        if (currentRoster.size > 0 && [...currentRoster].every(member => pausedMembers.has(member))) {
           autoRemaining = 0;
           reason = 'allPass';
-          broadcast('notice', { text: '全员均选择暂不补充，自由讨论自动暂停，等待你的指示。' });
+          broadcast('notice', { text: '当前参会成员均选择暂不补充，自由讨论自动暂停，等待你的指示。' });
           break;
         }
       } else {
-        consecutivePasses = 0;
+        pausedMembers.clear();
       }
       broadcastStatus();
     } catch (err) {
@@ -1038,7 +1073,7 @@ async function runAutoDiscussion(steps, untilDone = false) {
       break;
     }
   }
-  if (!pickNextSpeaker() && reason === 'steps' && autoRemaining > 0) reason = 'noSpeaker';
+  if (!chatActiveMembers().length && reason === 'steps' && autoRemaining > 0) reason = 'noSpeaker';
   autoRemaining = 0;
   autoUntilDone = false;
   broadcastStatus();
@@ -1586,9 +1621,8 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/meeting/config') {
       const body = await readJsonBody(req);
-      if (taskStatus().busy && (Array.isArray(body.activeMembers) || Array.isArray(body.memberOrder))) {
-        return sendJson(res, 409, { error: '当前有成员正在发言，发言期间已锁定成员顺序' });
-      }
+      const beforeActiveMembers = [...meeting.activeMembers];
+      const beforeMemberOrder = [...meeting.memberOrder];
       persistMeeting();
       const configChanges = [];
       if (typeof body.topic === 'string') {
@@ -1626,6 +1660,16 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
+      const memberChanges = [];
+      if (beforeActiveMembers.join('\u0000') !== meeting.activeMembers.join('\u0000')) {
+        memberChanges.push('参会成员：' + (meeting.activeMembers.join('、') || '（空）'));
+      }
+      if (beforeMemberOrder.join('\u0000') !== meeting.memberOrder.join('\u0000')) {
+        memberChanges.push('轮转顺序：' + meeting.memberOrder.join(' → '));
+      }
+      if (memberChanges.length) {
+        configChanges.push('成员设置已保存。' + memberChanges.join('；') + '。从下一棒生效。');
+      }
       let topicNoticeMsg = null;
       if (configChanges.length) {
         meeting.turnSeq += 1;
@@ -1646,9 +1690,49 @@ const server = http.createServer(async (req, res) => {
           ? { ...meetingMetadata(meeting), topicNotice: topicNoticeMsg }
           : meetingMetadata(meeting),
       }, MEETING_DATA_ROOT);
+      if (memberChanges.length) {
+        for (const [msgId, ticket] of inboxTickets) {
+          if (!meeting.activeMembers.includes(ticket.delivery.recipient)) {
+            appendEvent(meeting.id, { type: 'inbox_fail', payload: { msgId, reason: '成员已退出，待执行任务未启动' } }, MEETING_DATA_ROOT);
+            inboxTickets.delete(msgId);
+          }
+        }
+        pumpTaskInbox();
+      }
       if (topicNoticeMsg) broadcast('message', topicNoticeMsg);
       broadcast('config', getPublicState());
       return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/decisions/resolve') {
+      if (!req.headers['content-type']?.startsWith('application/json') ||
+          (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
+        return sendJson(res, 403, { error: '请从会议页提交选择' });
+      }
+      const { meetingId, messageId, choice } = await readJsonBody(req);
+      if (meetingId !== meeting.id || meeting.ended || meeting.recovery?.chainOk === false) {
+        return sendJson(res, 409, { error: '会议已切换、结束或只读' });
+      }
+      const source = meeting.messages.find(m => m.id === messageId);
+      const request = decisionRequest(source);
+      if (!request) return sendJson(res, 404, { error: '找不到待拍板的问题' });
+      if (choice !== null && !(Number.isInteger(choice) && choice >= 0 && choice < request.options.length)) {
+        return sendJson(res, 400, { error: '请选择当前列出的选项' });
+      }
+      const prior = meeting.messages.find(m => m.decisionResult?.messageId === messageId);
+      if (prior) return prior.decisionResult.choice === choice ? sendJson(res, 200, prior)
+        : sendJson(res, 409, { error: '这个问题已处理，请查看最新决定' });
+      const result = { messageId, proposer: source.speaker, question: request.question, choice,
+        selected: choice === null ? null : request.options[choice], submittedVia: 'meeting-page' };
+      const msg = { id: randomUUID(), speaker: '会议页', sourceType: '拍板回应', decisionResult: result,
+        text: request.question + ' — ' + (result.selected ?? '继续讨论，尚未决定'), ts: new Date().toISOString() };
+      persistMeeting();
+      appendEvent(meeting.id, { type: 'decision_resolved', payload: { message: msg } }, MEETING_DATA_ROOT);
+      meeting.turnSeq++;
+      meeting.messages.push(msg);
+      meeting.dirty = true;
+      broadcast('message', msg);
+      return sendJson(res, 200, msg);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/decision-cards/confirm') {
@@ -1688,7 +1772,7 @@ const server = http.createServer(async (req, res) => {
 
       if (busy) {
         meeting.pendingUserMsg = msg;
-        const current = currentMode === 'sequential' ? activeAborts.values().next().value : null;
+        const current = currentChatTurn;
         current?.requestInterjection();
         broadcast('notice', { text: current
           ? '插话已保存。当前工具完成后由同一成员接着回应。'
@@ -1697,17 +1781,22 @@ const server = http.createServer(async (req, res) => {
 
       const autoSteps = Number(body.autoSteps || 0);
       const autoUntil = body.untilDone === true || body.mode === 'until';
-      if ((autoSteps > 0 || autoUntil) && !taskStatus().busy) {
+      if ((autoSteps > 0 || autoUntil) && !chatBusy() && chatActiveMembers().length > 0) {
         runAutoDiscussion(autoSteps || 8, autoUntil);
       }
       return sendJson(res, 200, { ok: true, msg });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/turn/step') {
-      if (taskStatus().busy) return sendJson(res, 409, { error: '已有成员正在发言' });
       const body = await readJsonBody(req);
+      if (chatBusy()) return sendJson(res, 409, { error: '已有成员正在发言' });
+      const roster = chatActiveMembers();
       const who = body.who || null;
-      const chosen = who || pickNextSpeaker(true);
+      if (who && !roster.includes(who)) {
+        return sendJson(res, 409, { error: '该成员正在执行后台任务或已退出参会' });
+      }
+      const chosen = who || pickNextSpeaker(true, roster);
+      if (!chosen) return sendJson(res, 409, { error: '当前没有空闲的参会成员' });
       executeOneTurn(chosen).catch((err) => broadcast('error', { speaker: chosen, message: err.message }));
       return sendJson(res, 202, { ok: true, speaker: chosen });
     }
@@ -1759,15 +1848,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/turn/parallel') {
-      if (taskStatus().busy) return sendJson(res, 409, { error: '当前已有讨论正在进行中' });
       const body = await readJsonBody(req);
-      executeParallelRound(body.members || null).catch((err) => broadcast('error', { speaker: '系统', message: err.message }));
-      return sendJson(res, 202, { ok: true, members: meeting.activeMembers });
+      if (chatBusy()) return sendJson(res, 409, { error: '当前已有讨论正在进行中' });
+      const roster = chatActiveMembers();
+      const requested = Array.isArray(body.members)
+        ? [...new Set(body.members)].filter(member => roster.includes(member))
+        : null;
+      if ((requested && requested.length === 0) || (!requested && roster.length === 0)) {
+        return sendJson(res, 409, { error: '当前没有空闲的参会成员' });
+      }
+      executeParallelRound(requested).catch((err) => broadcast('error', { speaker: '系统', message: err.message }));
+      return sendJson(res, 202, { ok: true, members: requested || roster });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/turn/auto') {
-      if (taskStatus().busy) return sendJson(res, 409, { error: '讨论正在进行中' });
       const body = await readJsonBody(req);
+      if (chatBusy()) return sendJson(res, 409, { error: '讨论正在进行中' });
+      if (chatActiveMembers().length === 0) return sendJson(res, 409, { error: '当前没有空闲的参会成员' });
       const untilDone = body.untilDone === true || body.mode === 'until';
       runAutoDiscussion(body.steps || 8, untilDone);
       return sendJson(res, 202, { ok: true });

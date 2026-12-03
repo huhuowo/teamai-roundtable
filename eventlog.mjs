@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { INBOX_EVENT_TYPES } from './task-inbox.mjs';
 
 export const CHAIN_EVENT_TYPES = Object.freeze([
-  'history_import', 'decision_confirmed',
+  'history_import', 'decision_confirmed', 'decision_resolved',
   ...INBOX_EVENT_TYPES,
   'claim_verification_requested', 'claim_verification_completed', 'claim_revision',
   'session', 'turn_start', 'final', 'error', 'interrupt', 'note', 'tool_start', 'tool_end', 'meeting_start', 'meeting_config', 'user_message', 'meeting_end', 'blind_reveal', 'blind_decision',

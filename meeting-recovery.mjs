@@ -71,6 +71,10 @@ export function restoreMeeting(id, root, emptyMeeting) {
       state.messages.push(...event.payload.messages);
       state.turnSeq += event.payload.messages.length;
     }
+    if (event.type === 'decision_resolved') {
+      state.messages.push(event.payload.message);
+      state.turnSeq++;
+    }
     if (event.type === 'decision_confirmed') (state.decisionConfirmations ??= []).push(event.payload);
     if (event.type === 'meeting_config') {
       const { topicNotice, ...meta } = event.payload || {};
