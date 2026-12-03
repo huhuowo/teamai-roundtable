@@ -119,6 +119,15 @@ let activeSpeakers = [];      // 当前正在思考的成员数组
 let autoRemaining = 0;
 let autoTotal = 0;
 let autoUntilDone = false;
+let pendingDecisionReply = null;
+
+function continueAfterDecision() {
+  if (!pendingDecisionReply || pendingDecisionReply.meetingId !== meeting.id ||
+      meeting.ended || shuttingDown || chatBusy() || !chatActiveMembers().length) return;
+  const { steps, untilDone } = pendingDecisionReply;
+  pendingDecisionReply = null;
+  runAutoDiscussion(steps, untilDone);
+}
 
 // 按开会时间（本机日期）取 ISO 周目录，如 2026-W48；2027-01-01 → 2026-W53
 export function isoWeekDir(d) {
@@ -210,6 +219,7 @@ let exitTimer = null;
 let shuttingDown = false;
 
 function abortAllActive() {
+  pendingDecisionReply = null;
   stoppedGeneration += 1;
   for (const [msgId, ticket] of inboxTickets) {
     appendEvent(ticket.meetingId, { type: 'inbox_fail', payload: { msgId, reason: '任务队列已暂停' } }, MEETING_DATA_ROOT);
@@ -258,6 +268,7 @@ function checkStuckTurns() {
 setInterval(() => { try { checkStuckTurns(); } catch { /* 提醒失败不影响会议 */ } }, 30_000).unref();
 
 function broadcastStatus(extra = {}) {
+  if (pendingDecisionReply && !chatBusy()) setImmediate(continueAfterDecision);
   broadcast('status', {
     ...taskStatus(),
     autoRemaining,
@@ -350,7 +361,7 @@ function pickNextByOrder(active) {
   return active[0];
 }
 
-function pickNextSpeaker(consumePendingUser = true, roster = meeting.activeMembers) {
+function pickNextSpeaker(roster = meeting.activeMembers) {
   const active = roster.filter(member => MEMBERS[member]?.available);
   if (active.length === 0) return null;
   if (active.length === 1) return active[0];
@@ -358,7 +369,7 @@ function pickNextSpeaker(consumePendingUser = true, roster = meeting.activeMembe
   const lastMsg = meeting.messages[meeting.messages.length - 1];
   const pendingUser = meeting.pendingUserMsg;
   if (pendingUser) {
-    if (consumePendingUser) meeting.pendingUserMsg = null;
+    // The turn consumes this message after it snapshots the conversation.
     if (pendingUser.text) {
       for (const m of active) {
         if (pendingUser.text.includes(`@${m}`) || pendingUser.text.includes(`＠${m}`)) {
@@ -392,11 +403,16 @@ async function executeOneTurn(requestedSpeaker = null) {
     if (generation !== stoppedGeneration) return null;
     next = result.followUp;
     if (!chatActiveMembers().includes(next.speaker)) {
-      const speaker = pickNextSpeaker(true, chatActiveMembers());
+      const speaker = pickNextSpeaker(chatActiveMembers());
       if (!speaker) throw new Error('当前没有空闲的参会成员');
       next = { speaker, priorDraft: '', seenThrough: 0 };
     }
   }
+}
+
+function discussionTurnKind(messages, pendingUser = null) {
+  const last = pendingUser ?? messages.findLast(message => message.speaker !== '系统');
+  return last?.speaker === '用户' && last.text?.startsWith('【工程】') ? 'engineering' : 'discussion';
 }
 
 async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough }) {
@@ -421,6 +437,8 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
     const lastSeen = Math.max(meeting.lastSeenIndex[speaker] ?? 0, seenThrough);
     const cfg = meeting.memberSettings[speaker] || {};
     const snapshotMessages = meeting.messages.slice();
+    if (pendingDecisionReply?.meetingId === meeting.id &&
+        snapshotMessages.some(message => message.id === pendingDecisionReply.messageId)) pendingDecisionReply = null;
     snapshotLen = snapshotMessages.length;
     const materials = await listMaterials({ meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId: meeting.id });
     let prompt = buildMeetingPrompt({
@@ -441,6 +459,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
     if (priorDraft) {
       prompt += '\n\n上次被插话打断时已输出的草稿片段（仅供参考）：' + JSON.stringify(priorDraft);
     }
+    const turnKind = discussionTurnKind(snapshotMessages, meeting.pendingUserMsg);
     if (meeting.pendingUserMsg && snapshotMessages.includes(meeting.pendingUserMsg)) {
       meeting.pendingUserMsg = null;
     }
@@ -464,6 +483,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
       member: speaker,
       prompt,
       sessionId: existingSession,
+      turnKind,
       model: cfg.model,
       effort: cfg.effort,
       signal: turn.signal,
@@ -933,6 +953,8 @@ async function executeParallelRound(requestedMembers = null) {
   currentSpeaker = targets.join('、');
   const snapshotMessages = meeting.messages.slice();
   const snapshotLen = snapshotMessages.length;
+  const turnKind = discussionTurnKind(snapshotMessages, meeting.pendingUserMsg);
+  meeting.pendingUserMsg = null;
   const snapshotMaterials = await listMaterials({ meetingsRoot: path.join(MEETING_DATA_ROOT, '.meetings'), meetingId: meeting.id });
   const startedAt = Date.now();
   broadcastStatus({ startedAt });
@@ -964,6 +986,7 @@ async function executeParallelRound(requestedMembers = null) {
         member: speaker,
         prompt,
         sessionId: existingSession,
+        turnKind,
         model: cfg.model,
         effort: cfg.effort,
         signal: turn.signal,
@@ -1046,7 +1069,7 @@ async function runAutoDiscussion(steps, untilDone = false) {
 
   while (autoRemaining > 0) {
     const roster = chatActiveMembers();
-    const speaker = pickNextSpeaker(true, roster);
+    const speaker = pickNextSpeaker(roster);
     if (!speaker) break;
     try {
       const msg = await executeOneTurn(speaker);
@@ -1714,7 +1737,7 @@ const server = http.createServer(async (req, res) => {
           (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
         return sendJson(res, 403, { error: '请从会议页提交选择' });
       }
-      const { meetingId, messageId, choice } = await readJsonBody(req);
+      const { meetingId, messageId, choice, steps, mode } = await readJsonBody(req);
       if (meetingId !== meeting.id || meeting.ended || meeting.recovery?.chainOk === false) {
         return sendJson(res, 409, { error: '会议已切换、结束或只读' });
       }
@@ -1737,6 +1760,8 @@ const server = http.createServer(async (req, res) => {
       meeting.messages.push(msg);
       meeting.dirty = true;
       broadcast('message', msg);
+      pendingDecisionReply = { meetingId, messageId: msg.id, steps: steps || 1, untilDone: mode === 'until' };
+      setImmediate(continueAfterDecision);
       return sendJson(res, 200, msg);
     }
 
@@ -1800,7 +1825,7 @@ const server = http.createServer(async (req, res) => {
       if (who && !roster.includes(who)) {
         return sendJson(res, 409, { error: '该成员正在执行后台任务或已退出参会' });
       }
-      const chosen = who || pickNextSpeaker(true, roster);
+      const chosen = who || pickNextSpeaker(roster);
       if (!chosen) return sendJson(res, 409, { error: '当前没有空闲的参会成员' });
       executeOneTurn(chosen).catch((err) => broadcast('error', { speaker: chosen, message: err.message }));
       return sendJson(res, 202, { ok: true, speaker: chosen });

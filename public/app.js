@@ -315,7 +315,7 @@ function renderPendingDecision() {
     button.addEventListener('click', async () => {
       for (const child of controls.children) child.disabled = true;
       try {
-        const result = await api('/api/decisions/resolve', { meetingId, messageId: msg.id, choice: i < request.options.length ? i : null });
+        const result = await api('/api/decisions/resolve', { meetingId, messageId: msg.id, ...discussionSettings(), choice: i < request.options.length ? i : null });
         if (state.meeting?.id === meetingId) {
           collectDecisionSource(result);
           renderDecisionSpotlight();
@@ -1272,12 +1272,15 @@ function bindUI() {
   $('blindReviewBtn').addEventListener('click', () =>
     api('/api/turn/blind', { stage: 'review' }).catch(error => showToast(error.message)));
 
-  $('autoBtn').addEventListener('click', () => {
+  function discussionSettings() {
     const val = $('stepsSelect').value;
-    const body = val === 'until'
+    return val === 'until'
       ? { mode: 'until' }
       : { steps: val === 'custom' ? Number($('customStepsInput').value || 8) : Number(val) };
-    api('/api/turn/auto', body).catch((e) => showToast(e.message));
+  }
+
+  $('autoBtn').addEventListener('click', () => {
+    api('/api/turn/auto', discussionSettings()).catch((e) => showToast(e.message));
   });
 
   $('stopBtn').addEventListener('click', () => api('/api/turn/stop', {}).catch((e) => showToast(e.message)));

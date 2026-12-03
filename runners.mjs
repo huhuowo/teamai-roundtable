@@ -731,7 +731,7 @@ export async function runMemberTurn({
   onEvent = null,
   turnId = null,
 }) {
-  const timeoutMs = explicitTimeoutMs ?? (turnKind === 'task' ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
+  const timeoutMs = explicitTimeoutMs ?? ((turnKind === 'task' || turnKind === 'engineering') ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
   const started = Date.now();
   const def = MEMBERS[member];
   if (!def || !def.available) throw new Error(`暂不支持该成员: ${member}`);

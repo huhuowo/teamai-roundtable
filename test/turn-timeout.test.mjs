@@ -15,6 +15,7 @@ try {
   for (const [options, expected] of [
     [{}, 600000],
     [{ turnKind: 'task' }, 1500000],
+    [{ turnKind: 'engineering' }, 1500000],
     [{ turnKind: 'task', timeoutMs: 12345 }, 12345],
   ]) {
     timer.mock.resetCalls();
