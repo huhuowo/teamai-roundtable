@@ -68,7 +68,7 @@
 1. 复制项目根目录的 `roundtable.config.example.json` 为 `roundtable.config.json`。先保留一个已安装并登录的 CLI 席位，把 `workspace` 指向自己建立的测试目录。保留的席位可以自行命名。需要指定启动文件时填写 `bin`，然后运行 `.\roundtable.cmd doctor` 检查。配置文件留在本机。
 2. 运行 `.\roundtable.cmd start`，在厅堂开一张测试桌。把讨论设为一轮，请刚配置的成员回一句。先确认实际有回复，再逐个增加其他 CLI。工作目录、登录和可用模型按各自的 CLI 安装配置。
 3. 收到 Codex、Claude 或 Antigravity 的新发言时，观察席位的「上下文」读数是否即时更新。切换模型后，旧读数应立即清空。旧消息没有读数、当前模型或日志格式无法识别、DeepSeek DSH 暂无取数时，页面会显示「暂无数据」。
-4. Codex 席位显示「1.5x 快速档」时，请在**新开测试桌、该席位首次发言之前**勾选，再发一轮短消息。若 CLI 会话日志可读，用该次调用的 `thread_settings.service_tier` 确认实际档位，`priority` 表示快速档。Codex 在建线程时写定档位，续聊无法更改：已经发过言的席位再勾选，日志仍是 `default`，这是上游限制，不是配置错误。恢复同一场会议后继续发言，会沿用原线程的档位，可借此确认档位延续。
+4. Codex 席位显示「1.5x 快速档」时，请在**新开测试桌、该席位首次发言之前**勾选，再发一轮短消息。若 CLI 会话日志可读，用该次调用的 `thread_settings.service_tier` 确认实际档位，`priority` 表示快速档。Codex 在建线程时写定档位，续聊沿用建线程时的档位。用 `default` 建的线程，续聊会保留 `default`；用 `priority` 建的线程，续聊会保留 `priority`。恢复同一场会议后再发一条消息，可以核对档位是否延续。
 5. 「上下文」读数和本场「累计用量」是两套口径。不同 CLI 暴露的字段不同，某一席累计用量缺省，或 DeepSeek DSH 显示「暂无数据」，都属于上游能力边界。
 
 只配一个席位的最小 `roundtable.config.json` 示例（`workspace` 换成自己的测试目录；CLI 不在 PATH 上时再加 `bin`）：
