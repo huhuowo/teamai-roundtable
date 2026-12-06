@@ -146,7 +146,7 @@ function showHistory() {
     const read = element('a','看原文');
     read.href = '/transcript?' + query; read.target = '_blank'; read.rel='noopener';
     const save = element('a','导出纪要'); save.href = read.href + '&download=1';
-    const resume = action('独立续聊', async () => {
+    const resume = action('带发言开新桌', async () => {
       const result = await request('/continue?' + query,'POST');
       location.assign(result.url);
     });
@@ -180,7 +180,7 @@ async function refresh() {
     const label = element('div','','room-label');
     label.append(element('small',entry.status),element('h2',entry.label));
     if (entry.topic) label.append(element('p',entry.topic));
-    const enter = action('进入',async () => {
+    const enter = action('打开此桌',async () => {
       if (entry.status === '可进入') return enterRoom(entry);
       const result = await request('/activate/' + encodeURIComponent(entry.id),'POST');
       if (result.status === 'missing') location.assign(result.url);

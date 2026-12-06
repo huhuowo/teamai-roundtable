@@ -377,6 +377,15 @@ function renderDecisionSpotlight() {
   panel.scrollTop = scroll;
 }
 
+// 2026-12-06 agentA：从 bindUI() 内部提到顶层。拍板卡 renderPendingDecision 在顶层调用它，
+// 原先嵌在 bindUI 里导致点任何选项都报「discussionSettings is not defined」。
+function discussionSettings() {
+  const val = $('stepsSelect').value;
+  return val === 'until'
+    ? { mode: 'until' }
+    : { steps: val === 'custom' ? Number($('customStepsInput').value || 8) : Number(val) };
+}
+
 let pendingViewKey = null;
 function renderPendingDecision() {
   const panel = $('pendingDecision');
@@ -609,6 +618,45 @@ function renderSidebarActivity() {
   }
 }
 
+// 2026-12-06 agentD：上下文占用条。
+// 口径：只认「本场 + 本人 + 最近一次发言 + 模型与当前下拉框一致」的读数。
+// 任何一项对不上（换模型、开新会、还没跑过）一律显示「暂无数据」——宁可不显示，
+// 也不能把上一场或上一个模型的百分比画成这一场的。
+function latestContextMessage(memberId) {
+  const messages = state?.meeting?.messages || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.speaker !== memberId) continue;
+    return m.context ? m : null;
+  }
+  return null;
+}
+
+function contextBar(memberId, currentModel) {
+  const wrap = el('div', 'ctx-bar');
+  const msg = latestContextMessage(memberId);
+  const ctx = msg?.context;
+  // 2026-12-06 agentA：比「所选」不比「实报」。Claude 的 msg.model 是 CLI 实报的完整型号
+  // （如 claude-opus-5-5），下拉框存的是别名/default，直接比永远不等 → 永远「暂无数据」。
+  const sameModel = msg ? ((msg.modelSelected ?? msg.model) || '') === (currentModel || '') : false;
+  const usable = Boolean(ctx)
+    && Number.isFinite(ctx.used) && Number.isFinite(ctx.window) && ctx.window > 0
+    && sameModel && Boolean(msg.sessionId) && msg.sessionId === state.meeting.sessions?.[memberId];
+  if (!usable) {
+    wrap.appendChild(el('div', 'ctx-label', '上下文：暂无数据'));
+    return wrap;
+  }
+  const pct = Math.min(100, Math.max(0, (ctx.used / ctx.window) * 100));
+  wrap.appendChild(el('div', 'ctx-label',
+    `上下文 ${(ctx.used / 1000).toFixed(1)}k / ${(ctx.window / 1000).toFixed(0)}k · ${pct.toFixed(0)}%`));
+  const track = el('div', 'ctx-track');
+  const fill = el('div', 'ctx-fill' + (pct >= 80 ? ' warn' : ''));
+  fill.style.width = pct + '%';
+  track.appendChild(fill);
+  wrap.appendChild(track);
+  return wrap;
+}
+
 function renderMembers() {
   const box = $('memberList');
   if (!box || !state) return;
@@ -624,6 +672,7 @@ function renderMembers() {
     const enabled = (state.meeting?.activeMembers || allIds).includes(id);
     const setting = state.meeting?.memberSettings?.[id] || { model: m.defaultModel, effort: m.defaultEffort };
     const card = el('div', `member-card ${enabled ? '' : 'disabled'}`);
+    card.dataset.memberId = id;
     card.draggable = true;
     card.addEventListener('dragstart', () => { draggingId = id; });
     card.addEventListener('dragover', (e) => e.preventDefault());
@@ -658,6 +707,7 @@ function renderMembers() {
     top.appendChild(el('span', 'member-name', id));
     top.appendChild(el('span', 'member-meta', formatModelLabel(setting.model, null)));
     card.appendChild(top);
+    card.appendChild(contextBar(id, setting.model || m.defaultModel));
 
     if (m.canSwitchModel || m.canSwitchEffort) {
       const ctrl = el('div', 'member-controls');
@@ -686,6 +736,7 @@ function renderMembers() {
       };
       if (m.canSwitchModel) {
         const sel = document.createElement('select');
+        sel.className = 'member-model-select';
         for (const p of (m.modelPresets || [m.defaultModel])) {
           const opt = document.createElement('option');
           opt.value = p;
@@ -695,6 +746,9 @@ function renderMembers() {
         }
         sel.addEventListener('change', async () => {
           currentModel = sel.value;
+          // 换模型立刻作废旧读数：卡上的条改成「暂无数据」，不等下一次发言
+          const ctxSlot = card.querySelector('.ctx-bar');
+          if (ctxSlot) ctxSlot.replaceWith(contextBar(id, currentModel));
           const list = effortsFor(currentModel);
           const nextEffort = list.includes(setting.effort)
             ? setting.effort
@@ -715,6 +769,29 @@ function renderMembers() {
         ctrl.appendChild(effortSlot);
       }
       card.appendChild(ctrl);
+    }
+    // 2026-12-06 agentD：1.5x 快速档只对 Codex 席位开放（service_tier=fast → priority）。
+    // 会更快也更费额度，所以默认关，用户自己勾。
+    if (m.runner === 'codex') {
+      const fastRow = el('label', 'member-fast');
+      const fastBox = document.createElement('input');
+      fastBox.type = 'checkbox';
+      fastBox.checked = setting.fast === true;
+      fastBox.addEventListener('change', async () => {
+        fastBox.disabled = true;
+        try {
+          await api('/api/meeting/config', { memberSettings: { [id]: { ...setting, fast: fastBox.checked } } });
+          showToast(fastBox.checked ? '已开启 1.5x 快速档：仅新开会话生效，续聊沿用原档位' : '已关闭快速档');
+        } catch (err) {
+          fastBox.checked = !fastBox.checked;
+          showToast(err.message);
+        } finally {
+          fastBox.disabled = false;
+        }
+      });
+      fastRow.appendChild(fastBox);
+      fastRow.appendChild(el('span', null, '1.5x 快速档（仅新会话生效，更快，额度消耗更高）'));
+      card.appendChild(fastRow);
     }
     box.appendChild(card);
   }
@@ -1222,7 +1299,18 @@ function connectSSE() {
   es.addEventListener('status', (e) => { const status = JSON.parse(e.data); updateStatus(status); trackProgress(Boolean(status.busy || status.running)); });
   es.addEventListener('meeting_ended', (e) => showEnded(JSON.parse(e.data)));
   es.addEventListener('message', (e) => {
-    appendMessage(JSON.parse(e.data));
+    const message = JSON.parse(e.data);
+    const member = state?.members?.[message.speaker];
+    if (state?.meeting && member && message.turnId) {
+      state.meeting.messages.push(message);
+      if (message.sessionId) state.meeting.sessions[message.speaker] = message.sessionId;
+      const card = Array.from($('memberList')?.children || [])
+        .find(node => node.dataset.memberId === message.speaker);
+      const currentModel = card?.querySelector('.member-model-select')?.value
+        || state.meeting.memberSettings?.[message.speaker]?.model || member.defaultModel;
+      card?.querySelector('.ctx-bar')?.replaceWith(contextBar(message.speaker, currentModel));
+    }
+    appendMessage(message);
     refreshQuota();
   });
   es.addEventListener('blind-reveal', (e) => {
@@ -1454,13 +1542,6 @@ function bindUI() {
   $('blindReviewBtn').addEventListener('click', () =>
     api('/api/turn/blind', { stage: 'review' }).catch(error => showToast(error.message)));
 
-  function discussionSettings() {
-    const val = $('stepsSelect').value;
-    return val === 'until'
-      ? { mode: 'until' }
-      : { steps: val === 'custom' ? Number($('customStepsInput').value || 8) : Number(val) };
-  }
-
   $('autoBtn').addEventListener('click', () => {
     api('/api/turn/auto', discussionSettings()).catch((e) => showToast(e.message));
   });
@@ -1621,7 +1702,7 @@ function renderMaterials(list) {
   box.innerHTML = '';
   if (!list.length) {
     box.className = 'muted';
-    box.textContent = '暂无材料，可上传图片/文档或直接在输入框粘贴图片';
+    box.textContent = '暂无材料，用输入框左侧 📎 上传，或直接在输入框粘贴图片';
     return;
   }
   box.className = 'activity-list';

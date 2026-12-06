@@ -428,3 +428,12 @@ body { display: flex; overflow: hidden; }
   .composer-row textarea.review-draft:not(:placeholder-shown) { grid-column: 1 / -1; grid-row: 1; width: 100%; }
   .composer-row:has(.review-draft:not(:placeholder-shown)) .send-btn { justify-self: end; }
 }
+/* 2026-12-06 agentD：席位卡片上的上下文占用条 */
+.ctx-bar { margin: 6px 0 2px; }
+.ctx-label { font-size: var(--type-caption); color: var(--muted); margin-bottom: 3px; }
+.ctx-track { height: 4px; border-radius: 2px; background: var(--surface-soft); border: 1px solid var(--border); overflow: hidden; }
+.ctx-fill { height: 100%; background: var(--ok); transition: width .25s ease; }
+.ctx-fill.warn { background: var(--danger); }
+
+/* 2026-12-06 agentD：1.5x 快速档开关行 */
+.member-fast { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: var(--type-caption); color: var(--muted); cursor: pointer; }

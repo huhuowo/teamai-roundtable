@@ -44,10 +44,7 @@
           <div style="margin-bottom:6px;">
             <input id="materialTaskIdInput" type="text" placeholder="挂接任务卡号（可选，留空为未挂卡）" style="width:100%;font-size:12px;padding:4px 6px;" />
           </div>
-          <div class="btn-row" style="margin-bottom:6px;">
-            <button id="uploadMaterialBtn" class="btn flex-1" type="button">+ 上传图片 / 文档</button>
-            <input id="materialFileInput" type="file" hidden accept=".png,.jpg,.jpeg,.webp,.gif,.md,.txt,.json,.js,.mjs,.ts,.css,.csv,.log,.yaml,.yml" />
-          </div>
+          <input id="materialFileInput" type="file" hidden accept=".png,.jpg,.jpeg,.webp,.gif,.md,.txt,.json,.js,.mjs,.ts,.css,.csv,.log,.yaml,.yml" />
           <div id="materialsList" class="muted">暂无材料，可上传图片/文档或直接在输入框粘贴图片</div>
         </div>
       </details>
@@ -73,7 +70,7 @@
       </details>
     </section>
 
-    <details class="fold-box" open><summary>回合进度</summary><div id="progressList" class="fold-body muted">暂无回合进度</div></details>
+    <details class="fold-box"><summary>回合进度</summary><div id="progressList" class="fold-body muted">暂无回合进度</div></details>
     <details id="summaryBox" class="fold-box"><summary id="summaryTitle">阶段摘要（0）</summary><div id="summaryList" class="fold-body muted">暂无摘要</div></details>
     <details id="claimArchive" class="fold-box" hidden><summary>核验记录</summary><div class="fold-body"></div></details>
     <div class="aside-footer">

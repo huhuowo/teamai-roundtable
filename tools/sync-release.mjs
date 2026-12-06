@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 // 从主线同步到发布包（2026-12-01）。只改发布副本，不碰主线，主线指纹不变。
 // 用法：node tools/sync-release.mjs <主线目录>
 // 1. 白名单复制：根目录 *.mjs（除本机配置）、public/（除头像与 *.v3.* 旧文件）、test/、示例配置
@@ -46,7 +46,7 @@ const REPLACE = [
 // 成员称呼替换规则放在本机文件 scrub-rules.local.json（已 .gitignore），公开仓库里不出现真实名字
 try {
   const local = JSON.parse(fs.readFileSync(new URL('./scrub-rules.local.json', import.meta.url), 'utf8'));
-  for (const [from, to] of local.names || []) REPLACE.push([/\.(mjs|js|md|html)$/, new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), to]);
+  for (const [from, to] of local.names || []) REPLACE.push([/\.(mjs|js|md|html|css)$/, new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), to]);
 } catch { console.warn('未找到 tools/scrub-rules.local.json，只做通用替换'); }
 let edits = 0;
 for (const rel of copied) {

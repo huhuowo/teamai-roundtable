@@ -382,6 +382,89 @@ function parseCodexJsonl(stdout) {
   return { sessionId, text, usage };
 }
 
+// 2026-12-06 agentD：Codex 的「当前上下文占用」不能拿 turn.completed 的 usage 算。
+// 那个是一整个回合里多次请求（每调一次工具就多一次）的累计账单，本机实测累计 202 万、
+// 窗口 47.5 万，直接除会把进度条打爆。会话日志 rollout-*.jsonl 里每条 token_count 事件
+// 同时带 last_token_usage.input_tokens（本次真正送进去的量）和 model_context_window（分母）。
+const CODEX_SESSIONS_ROOT = path.join(os.homedir(), '.codex', 'sessions');
+
+function findCodexSessionFile(sessionId, dir = CODEX_SESSIONS_ROOT) {
+  if (!sessionId) return null;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return null; }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findCodexSessionFile(sessionId, full);
+      if (hit) return hit;
+    } else if (entry.name.startsWith('rollout-') && entry.name.endsWith(`-${sessionId}.jsonl`)) {
+      return full;
+    }
+  }
+  return null;
+}
+
+// 返回 { used, window, source }；取不到一律给 null，界面按「暂无数据」处理，不塞假数。
+export function readCodexContextUsage(sessionId) {
+  const missing = { used: null, window: null, source: 'missing' };
+  const file = findCodexSessionFile(sessionId);
+  if (!file) return missing;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { ...missing, source: 'unreadable' }; }
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"token_count"')) continue;
+    try {
+      const info = JSON.parse(lines[i])?.payload?.info;
+      const used = info?.last_token_usage?.input_tokens;
+      const win = info?.model_context_window;
+      if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(win) && win > 0) {
+        return { used, window: win, source: 'session_log' };
+      }
+    } catch {
+      // 跳过坏行，继续往上找
+    }
+  }
+  return missing;
+}
+
+const AGY_BRAIN_ROOT = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+
+function agyModelContextWindow(model) {
+  const m = String(model || '').trim().toLowerCase();
+  // Gemini 4 / 3 / 2.5 系列官方上下文窗口为 1M；未知模型返回 null，不猜分母。
+  if (/^gemini-(?:4|3|2\.5)(?:[.-]|$)/.test(m)) return 1000000;
+  return null;
+}
+
+// 2026-12-06 agentC：读取 agy 本地会话 transcript.jsonl 末条模型步骤的上下文占用。
+// 分子 = input_tokens + cache_read_tokens（单步实测：命中缓存时 input_tokens 不含缓存）。
+export function readAgyContextUsage(sessionId, model, brainRoot = AGY_BRAIN_ROOT) {
+  const missing = { used: null, window: null, source: 'missing' };
+  const sid = String(sessionId || '').trim();
+  if (!sid || /[\\/]|\.\./.test(sid)) return missing;
+  const file = path.join(brainRoot, sid, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!fs.existsSync(file)) return missing;
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return { ...missing, source: 'unreadable' }; }
+  const lines = raw.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line || !line.includes('"input_tokens"')) continue;
+    try {
+      const ev = JSON.parse(line);
+      if (!Number.isSafeInteger(ev?.input_tokens) || ev.input_tokens < 0) continue;
+      const cache = Number.isSafeInteger(ev?.cache_read_tokens) && ev.cache_read_tokens >= 0 ? ev.cache_read_tokens : 0;
+      const used = ev.input_tokens + cache;
+      const win = agyModelContextWindow(model || ev?.model);
+      return win ? { used, window: win, source: 'session_log' } : { used, window: null, source: 'missing' };
+    } catch {
+      // 跳过坏行，继续往上找
+    }
+  }
+  return missing;
+}
+
 function parseDshJsonl(stdout) {
   let sessionId = null;
   let finalText = '';
@@ -724,6 +807,16 @@ export function claudeStreamToEvents(ev, state) {
   if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
     // v3.1：子代理内部消息不算本人发言，但其工具调用带 parentCallId 上时间线
     const parentCallId = ev.parent_tool_use_id ? String(ev.parent_tool_use_id) : null;
+    // 2026-12-06 agentA：上下文占用取「本人最后一次请求」的 usage 三项之和。
+    // input_tokens 不含缓存，只取它会显示成个位数；result.usage 是整回合累计账单，会爆表。
+    // 子代理有自己的上下文，不计入本人占用。
+    const mu = ev.message.usage;
+    if (!parentCallId && mu && typeof mu === 'object') {
+      const parts = [mu.input_tokens, mu.cache_read_input_tokens, mu.cache_creation_input_tokens];
+      if (parts.every(v => v == null || (Number.isSafeInteger(v) && v >= 0)) && Number.isSafeInteger(mu.input_tokens)) {
+        state.lastContextUsed = parts.reduce((a, v) => a + (v || 0), 0);
+      }
+    }
     for (const c of ev.message.content) {
       if (c.type === 'text' && c.text && !parentCallId) state.texts.push(String(c.text));
       if (c.type === 'tool_use' && c.id && !state.tools.has(c.id)) {
@@ -766,6 +859,16 @@ export function claudeStreamToEvents(ev, state) {
       numTurns: num(ev.num_turns),
       durationMs: num(ev.duration_ms),
     };
+    // 分母：result.modelUsage[型号].contextWindow（2026-12-06 实测 haiku 返回 1000000）。
+    // 有子代理时 modelUsage 会有多个型号，只认本人型号；对不上且只有一项时才用那一项。
+    const mUsage = ev.modelUsage && typeof ev.modelUsage === 'object' ? ev.modelUsage : {};
+    const keys = Object.keys(mUsage);
+    const own = (state.model && mUsage[state.model]) || (keys.length === 1 ? mUsage[keys[0]] : null);
+    const win = own?.contextWindow;
+    const used = state.lastContextUsed;
+    state.context = Number.isSafeInteger(used) && Number.isSafeInteger(win) && win > 0
+      ? { used, window: win, source: 'cli_stream' }
+      : { used: Number.isSafeInteger(used) ? used : null, window: Number.isSafeInteger(win) && win > 0 ? win : null, source: 'missing' };
   }
   return out;
 }
@@ -805,6 +908,7 @@ export async function runMemberTurn({
   workingDirectory = null,
   model = null,
   effort = null,
+  fast = false,
   signal,
   timeoutMs: explicitTimeoutMs = null,
   turnKind = 'discussion',
@@ -829,6 +933,11 @@ export async function runMemberTurn({
     }
     if (chosenEffort && chosenEffort !== 'default') {
       extraFlags.push('-c', `model_reasoning_effort="${chosenEffort}"`);
+    }
+    // 2026-12-06 agentD实测：-c service_tier="fast" 会落成 thread_settings.service_tier="priority"，
+    // 即官方快速档（更快、额度消耗更高），所以按席位开关，不设默认。
+    if (fast === true) {
+      extraFlags.push('-c', 'service_tier="fast"');
     }
     // Pass shared permissions on exec before the resume subcommand.
     const sandboxArgs = [...sharedDirArgs(), '--skip-git-repo-check', '-s', 'danger-full-access'];
@@ -855,6 +964,7 @@ export async function runMemberTurn({
       resumed: Boolean(sessionId),
       text: parsed.text,
       usage: parsed.usage,
+      context: readCodexContextUsage(parsed.sessionId || sessionId),
       elapsedMs: Date.now() - started,
     };
   }
@@ -980,13 +1090,15 @@ export async function runMemberTurn({
     if (code !== 0 && !parsed.text) {
       throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
     }
+    const finalSessionId = parsed.sessionId || sessionId;
     return {
       member,
       model: chosenModel,
       effort: chosenEffort,
-      sessionId: parsed.sessionId || sessionId,
+      sessionId: finalSessionId,
       resumed: Boolean(sessionId),
       text: parsed.text,
+      context: readAgyContextUsage(finalSessionId, chosenModel),
       elapsedMs: Date.now() - started,
     };
   }
@@ -1049,6 +1161,7 @@ export async function runMemberTurn({
       elapsedMs: Date.now() - started,
       // 没收到 result 事件（超时/被杀）时明确标 missing，不留空让人猜
       usage: claudeState.usage || { source: 'missing' },
+      context: claudeState.context || { used: null, window: null, source: 'missing' },
     };
   }
 

@@ -493,6 +493,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
       turnKind,
       model: cfg.model,
       effort: cfg.effort,
+      fast: cfg.fast === true,
       signal: turn.signal,
       turnId: turn.turnId,
       onEvent: turn.capture,
@@ -524,6 +525,7 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
       modelReported: result.modelReported ?? null,
       effort: result.effort,
       usage: result.usage || null,
+      context: result.context || null,
     };
     if (!turn.settle('final', { message: msg, lastSeenIndex: meeting.messages.length === snapshotLen ? snapshotLen + 1 : snapshotLen })) return null;
     meeting.messages.push(msg);
@@ -612,7 +614,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
   const { recipient: member, taskId, role, revision, dispatchId } = delivery;
   const task = { taskId, role, revision, dispatchId, inboxId: turnId };
   const generation = stoppedGeneration;
-  const { model, effort } = meeting.memberSettings[member] || {};
+  const { model, effort, fast } = meeting.memberSettings[member] || {};
   const meetingId = meeting.id;
   let nextReview;
   let staging;
@@ -660,7 +662,7 @@ async function executeTaskDelivery(delivery, taskRecord, turnId, release) {
     }
     const prompt = ['你收到了一张圆桌任务卡。' + instruction, JSON.stringify(modelDelivery, null, 2)].join('\n\n');
     const result = await runMemberTurn({
-      member, prompt, sessionId: null, model, effort, workingDirectory: staging?.filesDir,
+      member, prompt, sessionId: null, model, effort, fast: fast === true, workingDirectory: staging?.filesDir,
       signal: turn.signal, turnId: turn.turnId, onEvent: turn.capture, turnKind: 'task',
     });
     const currentTask = meeting.tasks.find(card => card.id === taskId);
@@ -904,7 +906,7 @@ async function executeBlindRound(stage, question, parentRoundId = null) {
     const outcomes = await Promise.allSettled(targets.map(async member => {
       const settings = current.memberSettings[member] || {};
       const result = await runMemberTurn({ member, prompt, sessionId: null,
-        model: settings.model, effort: settings.effort, signal: controller.signal });
+        model: settings.model, effort: settings.effort, fast: settings.fast === true, signal: controller.signal });
       const text = result.text?.trim();
       if (!text || text.length > 18000) throw new Error('答卷无效');
       const review = stage === 'review' ? parseBlindReview(text, proposal.candidates) : null;
@@ -1015,6 +1017,7 @@ async function executeParallelRound(requestedMembers = null) {
         turnKind,
         model: cfg.model,
         effort: cfg.effort,
+        fast: cfg.fast === true,
         signal: turn.signal,
         turnId: turn.turnId,
         onEvent: turn.capture,
@@ -1046,6 +1049,7 @@ async function executeParallelRound(requestedMembers = null) {
         modelReported: result.modelReported ?? null,
         effort: result.effort,
         usage: result.usage || null,
+        context: result.context || null,
       };
       if (!turn.settle('final', { message: msg, lastSeenIndex: snapshotLen })) return null;
       meeting.messages.push(msg);
@@ -1736,11 +1740,17 @@ const server = http.createServer(async (req, res) => {
             const before = { ...meeting.memberSettings[m] };
             if (typeof cfg.model === 'string' && cfg.model.trim()) meeting.memberSettings[m].model = cfg.model.trim();
             if (typeof cfg.effort === 'string' && cfg.effort.trim()) meeting.memberSettings[m].effort = cfg.effort.trim();
+            // 2026-12-06 agentD：1.5x（Codex service_tier=fast）按席位开关，只接受布尔
+            if (cfg.fast === true || cfg.fast === false) meeting.memberSettings[m].fast = cfg.fast;
             const next = meeting.memberSettings[m];
             const changed = [];
             if (next.model !== before.model) changed.push('模型 ' + before.model + ' → ' + next.model);
             if (next.effort !== before.effort) changed.push('思考强度 ' + before.effort + ' → ' + next.effort);
-            if (changed.length) configChanges.push(m + ' · ' + changed.join('，') + '。从该成员下一次调用生效。');
+            const parts = [];
+            if (changed.length) parts.push(changed.join('，') + '。从该成员下一次调用生效。');
+            // 2026-12-06 agentA：codex 的 service_tier 在建线程时写定，续聊改不动（agentD对照线程实测），快速档单独说明
+            if (Boolean(next.fast) !== Boolean(before.fast)) parts.push('快速档 ' + (next.fast ? '开启' : '关闭') + '。仅对新开会话的首次调用生效，已有会话续聊沿用建线程时的档位。');
+            if (parts.length) configChanges.push(m + ' · ' + parts.join(''));
           }
         }
       }

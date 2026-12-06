@@ -19,6 +19,9 @@ const suites = [
   'background-during-chat.test.mjs',
   'concurrent-dispatch.test.mjs',
   'v32-ux-upgrades.test.mjs',
+  'frontend-scope.test.mjs',
+  'claude-context.test.mjs',
+  'agy-context.test.mjs',
 ];
 
 let passed = 0;
