@@ -18,6 +18,7 @@ const suites = [
   'live-config.test.mjs',
   'background-during-chat.test.mjs',
   'concurrent-dispatch.test.mjs',
+  'v32-ux-upgrades.test.mjs',
 ];
 
 let passed = 0;

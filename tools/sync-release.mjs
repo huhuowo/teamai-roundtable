@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+﻿#!/usr/bin/env node
 // 从主线同步到发布包（2026-12-01）。只改发布副本，不碰主线，主线指纹不变。
 // 用法：node tools/sync-release.mjs <主线目录>
 // 1. 白名单复制：根目录 *.mjs（除本机配置）、public/（除头像与 *.v3.* 旧文件）、test/、示例配置
@@ -12,7 +12,7 @@ const src = process.argv[2];
 if (!src) { console.error('用法: node tools/sync-release.mjs <主线目录>'); process.exit(2); }
 const dst = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const SKIP_ROOT = new Set(['roundtable.config.json', 'heartbeat-smoke-fixture.txt']);
+const SKIP_ROOT = new Set(['roundtable.config.json', 'heartbeat-smoke-fixture.txt', 'server.v3.mjs', 'smoke-avatar.mjs']);
 const SKIP_PUBLIC = name => name === 'avatars' || /\.v3\./.test(name);
 const copied = [];
 

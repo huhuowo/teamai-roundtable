@@ -21,7 +21,7 @@ export function decisionRequest(msg) {
   return { question, options };
 }
 
-// 拍板后的续聊意图要能从事件日志里恢复。
+// 2026-12-03 agentD：拍板后的续聊意图要能从事件日志里恢复。
 // 判据和服务器里「开新回合就清 pendingDecisionReply」一致：拍板事件之后出现过 turn_start，
 // 就说明已经有人接手；没有，才补投。只认带 followup 的新事件，旧日志不受影响。
 export function pendingDecisionFollowup(events) {

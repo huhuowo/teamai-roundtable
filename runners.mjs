@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import { CONFIG } from './config.mjs';
+import { discoverCatalogs, refreshAgyCatalog } from './model-discovery.mjs';
 
 // v3.1 配置外置（agentA 2026-12-01）：成员名单、工作区、CLI 位置全部来自 roundtable.config.json（见 config.mjs）。
 // 代码里只保留「每种运行器」的默认能力描述；同一种运行器可以配多个成员。
@@ -18,7 +19,14 @@ const RUNNER_DEFAULTS = {
   codex: {
     role: 'Codex CLI', color: '#c084fc',
     defaultModel: 'gpt-6.2-sol', defaultEffort: 'medium',
-    modelPresets: ['gpt-6.2-sol', 'gpt-6.1-sol'], effortPresets: ['low', 'medium', 'high'],
+    // 2026-12-01 按本机 Codex 模型目录核对（agentB报）：10 个模型；全部支持 low/medium/high/xhigh/max，两款 Luna 不支持 ultra。
+    modelPresets: [
+      'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+      'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
+      'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
+    ],
+    effortPresets: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+    effortExclusions: { 'gpt-6-luna': ['ultra'], 'gpt-5.6-luna': ['ultra'] },
     canSwitchModel: true, canSwitchEffort: true,
     permissionSummary: '高权限模式（danger-full-access，可读写本机与共享目录并执行命令）',
   },
@@ -26,7 +34,7 @@ const RUNNER_DEFAULTS = {
     role: 'DeepSeek DSH', color: '#38bdf8',
     defaultModel: 'deepseek-flash', defaultEffort: 'default',
     modelPresets: ['deepseek-flash'], effortPresets: ['default'],
-    canSwitchModel: false, canSwitchEffort: false,
+    canSwitchModel: true, canSwitchEffort: true,
     permissionSummary: '高权限模式（DSH danger-full-access，可读写本机与共享目录并执行命令）',
   },
   agy: {
@@ -38,9 +46,9 @@ const RUNNER_DEFAULTS = {
   },
   claude: {
     role: 'Claude Code', color: '#fb923c',
-    defaultModel: 'default', defaultEffort: '-',
-    modelPresets: ['default', 'opus', 'sonnet'], effortPresets: ['-'],
-    canSwitchModel: true, canSwitchEffort: false,
+    defaultModel: 'default', defaultEffort: 'default',
+    modelPresets: ['default', 'opus', 'sonnet'], effortPresets: ['default', 'low', 'medium', 'high', 'max'],
+    canSwitchModel: true, canSwitchEffort: true,
     permissionSummary: '较高权限（Claude Code acceptEdits + 读写/PowerShell/Bash/联网检索工具，可读写工作区与共享目录并执行命令）',
   },
 };
@@ -52,6 +60,77 @@ export const MEMBERS = Object.fromEntries(CONFIG.members.map(m => [m.id, {
   enabledByDefault: m.enabledByDefault ?? true,
   available: m.available ?? true,
 }]));
+
+// 动态目录（2026-12-02）：模型与思考档每次从本机来源重算，CLI 更新后刷新页面即可看到新模型。
+// 来源失败时退回 RUNNER_DEFAULTS 的静态清单，侧栏不会空。
+const runnerOf = (id) => CONFIG.members.find((m) => m.id === id)?.runner;
+const liveCatalogs = { value: null };
+const catalogFor = (runner) => liveCatalogs.value?.[runner];
+
+export function refreshModelCatalogs() {
+  try {
+    const bins = {};
+    for (const m of CONFIG.members) if (m.bin) bins[m.runner] = m.bin;
+    liveCatalogs.value = discoverCatalogs(bins);
+    return liveCatalogs.value;
+  } catch {
+    return liveCatalogs.value;
+  }
+}
+let catalogCheckAt = 0;
+let catalogRefreshing = false;
+export function refreshCatalogIfDue() {
+  if (catalogRefreshing || Date.now() < catalogCheckAt) return;
+  catalogCheckAt = Date.now() + 60000;
+  const bins = Object.fromEntries(CONFIG.members.filter(m => m.bin).map(m => [m.runner,m.bin]));
+  const next = discoverCatalogs({ ...bins, agy: null });
+  liveCatalogs.value = { ...next, agy: liveCatalogs.value?.agy ?? next.agy };
+  if (bins.agy) {
+    catalogRefreshing = true;
+    refreshAgyCatalog(bins.agy).then(catalog => { if (catalog) liveCatalogs.value.agy = catalog; })
+      .finally(() => { catalogRefreshing = false; });
+  }
+}
+
+const effortUnion = (runner) => {
+  const set = new Set(RUNNER_DEFAULTS[runner]?.effortPresets || []);
+  for (const list of Object.values(catalogFor(runner)?.effortsByModel || {})) for (const e of list) set.add(e);
+  return [...set];
+};
+
+for (const [id, member] of Object.entries(MEMBERS)) {
+  const runner = runnerOf(id);
+  if (!RUNNER_DEFAULTS[runner]) continue;
+  Object.defineProperty(member, 'modelPresets', {
+    enumerable: true,
+    configurable: true,
+    get: () => catalogFor(runner)?.models?.length ? catalogFor(runner).models : RUNNER_DEFAULTS[runner].modelPresets,
+  });
+  Object.defineProperty(member, 'effortPresets', {
+    enumerable: true,
+    configurable: true,
+    get: () => {
+      const union = effortUnion(runner);
+      return union.length ? union : RUNNER_DEFAULTS[runner].effortPresets;
+    },
+  });
+  Object.defineProperty(member, 'effortExclusions', {
+    enumerable: true,
+    configurable: true,
+    get: () => {
+      const cat = catalogFor(runner);
+      const union = effortUnion(runner);
+      const out = {};
+      for (const model of cat?.models || []) {
+        const allowed = cat?.effortsByModel?.[model];
+        if (!allowed?.length) continue;
+        const missing = union.filter((e) => !allowed.includes(e));
+        if (missing.length) out[model] = missing;
+      }
+      return out;
+    },
+  });
+}
 
 const sharedDirArgs = () => (CONFIG.sharedDir ? ['--add-dir', CONFIG.sharedDir] : []);
 const memberCwd = (def, workingDirectory) => workingDirectory ?? def.workspace ?? undefined;
@@ -123,6 +202,8 @@ function readDeepSeekKeyInMemory(def) {
 }
 
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TIMEOUT_MS) || 600000;
+// 2026-12-02 agentA：任务卡回合（执行/验收）单独放宽到 25 分钟；讨论、核验、盲轮仍走上面的 10 分钟。
+// 无进展提醒另由 progress-summary.mjs 的 120 秒静默阈值负责，这里只管总上限。
 export const TASK_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TASK_TIMEOUT_MS) || 1500000;
 
 /**
@@ -456,7 +537,6 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
   const topicLine = topicIsAuto
     ? '本场未设议题（用户留空）：自由聊，先回应用户本人，别把会议编号当成要讨论的题目。'
     : `本场议题：${topic}`;
-
   const materialLines = materials.length ? [
     '本场材料（用户上传，可直接读取下列本机路径）：',
     ...materials.map(item => `- ${item.filename}：${item.localPath}`),
@@ -731,6 +811,7 @@ export async function runMemberTurn({
   onEvent = null,
   turnId = null,
 }) {
+  // 显式传入优先；否则任务卡回合 25 分钟，其余 10 分钟
   const timeoutMs = explicitTimeoutMs ?? ((turnKind === 'task' || turnKind === 'engineering') ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
   const started = Date.now();
   const def = MEMBERS[member];
@@ -791,51 +872,58 @@ export async function runMemberTurn({
       emit('note', { kind: 'prompt_folded', omitted: shrunk.omitted, limit: DSH_MAX_PROMPT_CHARS });
     }
     const dshPrompt = shrunk.text;
-    const args = sessionId
-      ? [dshBin, '--profile', 'headless', '--json', '--session-id', sessionId, '--', dshPrompt]
-      : [dshBin, '--profile', 'headless', '--json', '--', dshPrompt];
-    const { code, stdout, stderr } = await spawnWithControl(nodeBin, args, {
-      cwd: memberCwd(def, workingDirectory),
-      env,
-      timeoutMs,
-      signal,
-      onSpawn: (child) => emit('note', { kind: 'process', pid: child.pid }),
-      onLine: makeSessionLineWatcher(emit, (ev) => {
-        // 实测（2026-11-29，13 条事件）dsh --json 的方言：
-        //   session{sessionId,cwd} / status{phase:turn_start|step_start|step_end|turn_end}
-        //   thinking{text} / tool_call{callId,tool,input} / tool_result{callId,status,result}
-        //   text{text}（整段落一次，**没有逐 token 的 delta**） / final{text}
-        if (ev.type === 'text' && typeof ev.text === 'string' && ev.text) {
-          emit('delta', { text: ev.text, granularity: 'whole_message' });
-        } else if (ev.type === 'tool_call') {
-          // 只报 kind 与路径；exec 的命令原文一律不进事件（防凭据泄露）
-          const input = ev.input && typeof ev.input === 'object' ? ev.input : {};
-          emit('tool_start', {
-            callId: String(ev.callId || ''),
-            kind: mapDshToolKind(ev.tool),
-            path: input.file_path || input.path || null,
-          });
-        } else if (ev.type === 'tool_result') {
-          emit('tool_end', {
-            callId: String(ev.callId || ''),
-            ok: ev.status === 'completed',
-          });
-        }
-      }),
-    });
-    const parsed = parseDshJsonl(stdout);
-    if (code !== 0 && !parsed.text) {
-      throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
-    }
-    return {
-      member,
-      model: chosenModel,
-      effort: chosenEffort,
-      sessionId: parsed.sessionId || sessionId,
-      resumed: Boolean(sessionId),
-      text: parsed.text,
-      elapsedMs: Date.now() - started,
-    };
+    const selectionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roundtable-model-'));
+    const overlay = path.join(selectionDir, 'selection.yml');
+    try {
+      const config = { provider: 'deepseek-official', model: chosenModel };
+      if (!['-', 'default'].includes(chosenEffort)) config.reasoningEffort = chosenEffort;
+      fs.writeFileSync(overlay, JSON.stringify([{id:'agent-default-model',config}]));
+      const args = sessionId
+        ? [dshBin, '--profile', 'headless', '--patch', overlay, '--json', '--session-id', sessionId, '--', dshPrompt]
+        : [dshBin, '--profile', 'headless', '--patch', overlay, '--json', '--', dshPrompt];
+      const { code, stdout, stderr } = await spawnWithControl(nodeBin, args, {
+        cwd: memberCwd(def, workingDirectory),
+        env,
+        timeoutMs,
+        signal,
+        onSpawn: (child) => emit('note', { kind: 'process', pid: child.pid }),
+        onLine: makeSessionLineWatcher(emit, (ev) => {
+          // 实测（2026-11-29，13 条事件）dsh --json 的方言：
+          //   session{sessionId,cwd} / status{phase:turn_start|step_start|step_end|turn_end}
+          //   thinking{text} / tool_call{callId,tool,input} / tool_result{callId,status,result}
+          //   text{text}（整段落一次，**没有逐 token 的 delta**） / final{text}
+          if (ev.type === 'text' && typeof ev.text === 'string' && ev.text) {
+            emit('delta', { text: ev.text, granularity: 'whole_message' });
+          } else if (ev.type === 'tool_call') {
+            // 只报 kind 与路径；exec 的命令原文一律不进事件（防凭据泄露）
+            const input = ev.input && typeof ev.input === 'object' ? ev.input : {};
+            emit('tool_start', {
+              callId: String(ev.callId || ''),
+              kind: mapDshToolKind(ev.tool),
+              path: input.file_path || input.path || null,
+            });
+          } else if (ev.type === 'tool_result') {
+            emit('tool_end', {
+              callId: String(ev.callId || ''),
+              ok: ev.status === 'completed',
+            });
+          }
+        }),
+      });
+      const parsed = parseDshJsonl(stdout);
+      if (code !== 0 && !parsed.text) {
+        throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
+      }
+      return {
+        member,
+        model: chosenModel,
+        effort: chosenEffort,
+        sessionId: parsed.sessionId || sessionId,
+        resumed: Boolean(sessionId),
+        text: parsed.text,
+        elapsedMs: Date.now() - started,
+      };
+    } finally { fs.rmSync(selectionDir, { recursive: true, force: true }); }
   }
 
   if (def.runner === 'agy') {
@@ -849,7 +937,7 @@ export async function runMemberTurn({
     const agyPrompt = shrunk.text;
     const baseFlags = [
       '--model', chosenModel,
-      '--effort', chosenEffort,
+      ...(['default', '-'].includes(chosenEffort) ? [] : ['--effort', chosenEffort]),
       '--dangerously-skip-permissions',
       ...sharedDirArgs(),
       '--output-format', 'stream-json',
@@ -928,6 +1016,7 @@ export async function runMemberTurn({
       '--append-system-prompt', ROUNDTABLE_CLAUDE_APPEND,
     ];
     if (chosenModel && chosenModel !== 'default') flags.push('--model', chosenModel);
+    if (!['default', '-'].includes(chosenEffort)) flags.push('--effort',chosenEffort);
     if (sessionId) flags.push('--resume', sessionId);
     const claudeState = { model: null, texts: [], tools: new Map() };
     const { code, stdout, stderr } = await spawnWithControl(bin, flags, {

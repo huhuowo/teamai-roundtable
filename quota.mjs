@@ -85,9 +85,10 @@ export async function readDshAccountQuota(filePath = DSH_USAGE_FILE, member = 'd
     if (balance === null && todayUsage === null) {
       return { member, available: false, source: 'dsh-local', estimated: false, summary: '未提供', updatedAt: date };
     }
+    const unit = data.accounting?.books?.[data.accounting?.active]?.currency || '';
     const parts = [];
-    if (balance !== null) parts.push(`余额 ${balance}`);
-    if (todayUsage !== null) parts.push(`今日全通道已用 ${todayUsage}`);
+    if (balance !== null) parts.push(`余额 ${balance} ${unit}`);
+    if (todayUsage !== null) parts.push(`今日全通道已用 ${todayUsage} ${unit}`);
     return {
       member,
       available: true,
@@ -102,21 +103,83 @@ export async function readDshAccountQuota(filePath = DSH_USAGE_FILE, member = 'd
 }
 
 // v3.1：按成员的运行器类型给额度来源，不再按成员名写死
-const UNPROBED = {
-  codex: { source: 'codex-readonly', summary: '未提供（待接只读探针）' },
-  agy: { source: 'antigravity-readonly', summary: '未提供（待接只读探针）' },
-  claude: { source: 'claude-subscription', summary: '未提供' },
-};
+async function readJson(file) {
+  return JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+}
 
-/**
- * 采集各成员账户剩余额度（只读，未接通渠道明确标「未提供」）。
- * @param {{ dshUsagePath?: string, memberDefs?: Array<{ id: string, runner: string }> }} options
- */
+function windowsSummary(windows) {
+  return windows.filter(([, used]) => Number.isFinite(used) && used >= 0 && used <= 100)
+    .map(([name, used]) => name + ' 剩余 ' + Math.round(100 - used) + '%').join(' · ');
+}
+
+async function claudeQuota() {
+  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const files = await Promise.all(['QuotaBubble','ClaudeQuotaBubble'].map(dir =>
+    readJson(path.join(base, dir, 'state.json')).catch(() => null)));
+  for (const snapshot of files.filter(x => x?.rate_limits && /^claude/.test(x.source || '')).sort((a,b) => b.captured_at - a.captured_at)) {
+    const summary = windowsSummary([['5小时',snapshot.rate_limits.five_hour?.used_percentage],
+      ['7天',snapshot.rate_limits.seven_day?.used_percentage]]);
+    if (summary) return { summary, updatedAt: new Date(snapshot.captured_at * 1000).toISOString() };
+  }
+}
+
+async function codexQuota() {
+  const base = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+  let dirs = [base];
+  for (let level = 0; level < 3; level++) {
+    const nested = await Promise.all(dirs.map(async dir => (await fs.readdir(dir,{withFileTypes:true}))
+      .filter(e => e.isDirectory() && /^\d{2,4}$/.test(e.name)).map(e => path.join(dir,e.name))));
+    dirs = nested.flat().sort().reverse().slice(0,3);
+  }
+  for (const dir of dirs) {
+    const names = (await fs.readdir(dir)).filter(n => n.startsWith('rollout-') && n.endsWith('.jsonl'));
+    const files = await Promise.all(names.map(async name => ({ name, mtime:(await fs.stat(path.join(dir,name))).mtimeMs })));
+    for (const {name} of files.sort((a,b)=>b.mtime-a.mtime).slice(0,8)) {
+      const file = await fs.open(path.join(dir,name),'r');
+      try {
+        const {size}=await file.stat();
+        const buf=Buffer.alloc(Math.min(size, 1024*1024));
+        await file.read(buf,0,buf.length,size-buf.length);
+        for (const line of buf.toString('utf8').split('\n').reverse()) {
+          if (!line.includes('"rate_limits":{') || !line.includes('"type":"token_count"')) continue;
+          let ev; try { ev=JSON.parse(line); } catch {continue;}
+          const lim=ev.payload?.rate_limits;
+          if (ev.type !== 'event_msg' || ev.payload?.type !== 'token_count' || !lim || (lim.limit_id && lim.limit_id !== 'codex')) continue;
+          const summary=windowsSummary([lim.primary,lim.secondary].filter(Boolean).map(w=>[
+            w.window_minutes % 1440 === 0 ? w.window_minutes/1440+'天' : w.window_minutes/60+'小时',w.used_percent]));
+          if (summary) return {summary,updatedAt:ev.timestamp};
+        }
+      } finally {await file.close();}
+    }
+  }
+}
+
+async function agyQuota() {
+  const state=await readJson(path.join(os.homedir(),'.gemini','config','plugins','gemini-neko-cockpit','runtime_server.json'));
+  if(!Number.isInteger(state.port) || state.port < 1 || state.port > 65535) return;
+  const res=await fetch('http://127.0.0.1:'+state.port+'/api/quota',{signal:AbortSignal.timeout(6500),redirect:'error'});
+  if(!res.ok) return;
+  const {quota}=await res.json();
+  const summary=windowsSummary((quota?.groups || []).map(g=>[g.label || g.family,g.maxUsedPct]));
+  if(summary) return {summary,updatedAt:quota.fetchedAtMs ? new Date(quota.fetchedAtMs).toISOString():null};
+}
+
+const readers={codex:codexQuota,claude:claudeQuota,agy:agyQuota};
+const probeCache=new Map();
+async function probe(runner) {
+  const previous=probeCache.get(runner);
+  if(previous && previous.until>Date.now()) return previous.value;
+  const value=readers[runner]().catch(()=>null);
+  probeCache.set(runner,{until:Date.now()+30000,value});
+  return value;
+}
+
 export async function readAllAccountQuotas({ dshUsagePath = DSH_USAGE_FILE, memberDefs = [] } = {}) {
-  return Promise.all(memberDefs.map(async ({ id, runner }) => {
-    if (runner === 'dsh') return readDshAccountQuota(dshUsagePath, id);
-    const u = UNPROBED[runner] || { source: 'unknown', summary: '未提供' };
-    return { member: id, available: false, source: u.source, estimated: false, summary: u.summary, updatedAt: null };
+  return Promise.all(memberDefs.map(async ({id:member,runner}) => {
+    if(runner==='dsh') return readDshAccountQuota(dshUsagePath,member);
+    const data=readers[runner] && await probe(runner);
+    return {member,source:runner+'-local',estimated:false,available:Boolean(data),
+      summary:data?.summary || '暂未读到额度',updatedAt:data?.updatedAt || null};
   }));
 }
 

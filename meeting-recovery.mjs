@@ -4,8 +4,8 @@ import path from 'node:path';
 import { eventsPath, readEvents, recoveryPlan } from './eventlog.mjs';
 
 export function meetingMetadata(meeting) {
-  const { id, createdAt, week, automaticTopic, topic, memberOrder, activeMembers, memberSettings } = meeting;
-  return { id, createdAt, week, automaticTopic, topic, memberOrder, activeMembers, memberSettings };
+  const { id, createdAt, week, automaticTopic, topic, memberOrder, activeMembers, memberSettings, summarySpeaker } = meeting;
+  return { id, createdAt, week, automaticTopic, topic, memberOrder, activeMembers, memberSettings, summarySpeaker: summarySpeaker || null };
 }
 
 // 为什么用三态：空返回同时表示「没有候选」和「候选都散会了」，

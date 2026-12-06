@@ -369,26 +369,94 @@ function renderPendingDecision() {
   const label = pending.length > 1 ? '待你拍板（' + pending.length + '）' : '待你拍板';
   panel.append(el('strong', '', label), el('div', '', request.question), source);
   const controls = el('div', 'decision-options');
+  const customRow = el('div', 'decision-custom-row');
+  const customInput = el('input', '');
+  customInput.type = 'text';
+  customInput.maxLength = 500;
+  customInput.placeholder = '或输入自定义意见，回车提交…';
+  const customBtn = el('button', 'btn primary', '提交自定义');
+  customBtn.type = 'button';
+  const dismissBtn = el('button', 'btn decision-dismiss-btn', '关闭此卡');
+  dismissBtn.type = 'button';
+
+  const setAllDisabled = (disabled) => {
+    for (const child of controls.children) child.disabled = disabled;
+    customInput.disabled = disabled;
+    customBtn.disabled = disabled;
+    dismissBtn.disabled = disabled;
+  };
+  const submitDecision = async (payload) => {
+    setAllDisabled(true);
+    try {
+      const result = await api('/api/decisions/resolve', { meetingId, messageId: msg.id, ...discussionSettings(), ...payload });
+      if (state.meeting?.id === meetingId) {
+        collectDecisionSource(result);
+        renderDecisionSpotlight();
+      }
+      const statusMsg = {
+        dismissed: '已关闭该拍板卡',
+        started: '已提交，正在安排下一位接话…',
+        queued: '已收到，当前成员发言结束后自动续聊',
+        no_speaker: '已保存决定（当前无空闲参会成员，未自动续聊）',
+      }[result?.followupStatus];
+      if (statusMsg) showToast(statusMsg);
+    } catch (error) {
+      showToast('提交失败：' + error.message);
+      setAllDisabled(false);
+    }
+  };
+
   const choices = [...request.options, '继续讨论'];
   choices.forEach((text, i) => {
     const button = el('button', 'btn', text);
     button.type = 'button';
-    button.addEventListener('click', async () => {
-      for (const child of controls.children) child.disabled = true;
-      try {
-        const result = await api('/api/decisions/resolve', { meetingId, messageId: msg.id, ...discussionSettings(), choice: i < request.options.length ? i : null });
-        if (state.meeting?.id === meetingId) {
-          collectDecisionSource(result);
-          renderDecisionSpotlight();
-        }
-      } catch (error) {
-        showToast(error.message);
-        for (const child of controls.children) child.disabled = false;
-      }
-    });
+    button.addEventListener('click', () => submitDecision({ choice: i < request.options.length ? i : null }));
     controls.append(button);
   });
-  panel.append(controls);
+  const submitCustom = () => {
+    const text = customInput.value.trim();
+    if (!text) {
+      showToast('请先输入自定义意见');
+      customInput.focus();
+      return;
+    }
+    submitDecision({ choice: null, customText: text });
+  };
+  customBtn.addEventListener('click', submitCustom);
+  customInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      submitCustom();
+    }
+  });
+  dismissBtn.addEventListener('click', () => submitDecision({ dismiss: true }));
+  customRow.append(customInput, customBtn, dismissBtn);
+  panel.append(controls, customRow);
+}
+
+function clearStartupRecoveryIfPersisted() {
+  if (!startupRecoveryCandidates.length) return;
+  startupRecoveryCandidates = [];
+  if (state?.meeting) state.meeting.persisted = true;
+  renderRecoveryBanner(state?.meeting?.recovery || null, startupRecoveryCandidates);
+}
+
+function renderSummarySpeakerSelect() {
+  const select = $('summarySpeakerSelect');
+  if (!select || !state?.meeting) return;
+  const current = state.meeting.summarySpeaker || '';
+  const order = state.meeting.memberOrder || Object.keys(state.members || {});
+  select.replaceChildren();
+  const noneOpt = el('option', '', '关闭（收敛后不自动总结）');
+  noneOpt.value = '';
+  select.appendChild(noneOpt);
+  for (const id of order) {
+    if (!state.members?.[id]?.available) continue;
+    const opt = el('option', '', `${id}（收敛后自动发阶段总结）`);
+    opt.value = id;
+    select.appendChild(opt);
+  }
+  select.value = current;
 }
 
 function buildMessageNode(msg) {
@@ -429,6 +497,7 @@ function isPassMessage(msg) {
 
 function appendMessage(msg) {
   document.querySelector('.review-opening')?.remove();
+  clearStartupRecoveryIfPersisted();
   if (collectDecisionSource(msg)) renderDecisionSpotlight();
   const chat = $('chat');
   if (!chat) return;
@@ -973,6 +1042,7 @@ function applyFullState(nextState) {
   tag.querySelector('.id-rest').textContent = id.slice(8);
   tag.title = id;
   renderMembers();
+  renderSummarySpeakerSelect();
 
   const chat = $('chat');
   chat.innerHTML = '';
@@ -1085,7 +1155,7 @@ async function refreshProgress() {
   }
 }
 
-// 阶段/定时摘要卡（拾笺 2026-11-30，隔离版）：最新在上，最多显示 12 张
+// 阶段/定时摘要卡（agentA 2026-11-30，隔离版）：最新在上，最多显示 12 张
 function renderSummaries(cards) {
   const panel = $('summaryList');
   if (!panel) return;
@@ -1149,10 +1219,12 @@ function connectSSE() {
       }
     }
     state = next;
+    if (state.meeting?.persisted) clearStartupRecoveryIfPersisted();
     renderMeetingTitle();
     renderTaskActions();
     renderBlindDecision();
     renderMembers();
+    renderSummarySpeakerSelect();
     scheduleProgressRefresh();
   });
   es.addEventListener('reset', (e) => {
@@ -1166,7 +1238,7 @@ function connectSSE() {
     if (Array.isArray(d.materials)) renderMaterials(d.materials);
   });
   es.addEventListener('saved', (e) => showToast(`纪要已保存：${JSON.parse(e.data).savedPath || ''}`));
-  // v3.1（拾笺 2026-11-30）：恢复「本轮接力已结束」信号。后端 runAuto 收尾时 broadcast('ended')，
+  // v3.1（agentA 2026-11-30）：恢复「本轮接力已结束」信号。后端 runAuto 收尾时 broadcast('ended')，
   // v3 前端曾漏掉监听。界面提示始终显示；桌面通知仅在已授权时发，未授权不影响界面提示。
   es.addEventListener('ended', (e) => {
     const d = JSON.parse(e.data || '{}');
@@ -1186,7 +1258,7 @@ function unlockEndSound() {
     if (endSoundCtx.state === 'suspended') endSoundCtx.resume();
   } catch {}
 }
-// v3.1 修（拾笺 2026-11-30，用户「收敛结束没声音」）：原来只在第一次 click 解锁一次，
+// v3.1 修（agentA 2026-11-30，用户「收敛结束没声音」）：原来只在第一次 click 解锁一次，
 // 之后浏览器把 AudioContext 挂起（后台标签、长时间无交互）就永久静默；用回车发消息也从不触发 click。
 // 现在每次指针/键盘交互（含点「开始接力」「并发齐答」、回车发送）都重试解锁，捕获阶段监听不被拦截。
 for (const t of ['pointerdown', 'keydown', 'click']) document.addEventListener(t, unlockEndSound, { capture: true, passive: true });
@@ -1307,6 +1379,17 @@ function bindUI() {
     if (!confirm('退出服务后刷新页面会连接失败，确定退出？')) return;
     await api('/api/shutdown', {}).catch(() => {});
     showToast('服务正在退出…');
+  });
+
+  $('summarySpeakerSelect')?.addEventListener('change', async (e) => {
+    const value = e.target.value || null;
+    try {
+      await api('/api/meeting/config', { summarySpeaker: value });
+      showToast(value ? `每轮收敛总结人已设为 ${value}` : '已关闭每轮收敛自动总结');
+    } catch (err) {
+      showToast(err.message);
+      renderSummarySpeakerSelect();
+    }
   });
 
   $('shutdownBtn').addEventListener('click', async () => {

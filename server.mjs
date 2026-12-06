@@ -34,7 +34,7 @@ import { beginRoundtableTurn } from './turn-lifecycle.mjs';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { appendEvent, readEvents, recoveryPlan } from './eventlog.mjs';
 import { meetingMetadata, describeRecovery, restoreMeeting } from './meeting-recovery.mjs';
-import { MEMBERS, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn } from './runners.mjs';
+import { MEMBERS, refreshCatalogIfDue, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn } from './runners.mjs';
 import { CONFIG } from './config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,6 +86,7 @@ function createEmptyMeeting(topic = '', activeMembers = Object.keys(MEMBERS).fil
     memberOrder: [...allIds],
     activeMembers: activeMembers.filter((m) => MEMBERS[m]?.available),
     memberSettings: merged,
+    summarySpeaker: null,
     tasks: [],
     messages: [],
     decisionConfirmations: [],
@@ -290,6 +291,7 @@ function getPublicState() {
       memberOrder: meeting.memberOrder,
       activeMembers: meeting.activeMembers,
       memberSettings: meeting.memberSettings,
+      summarySpeaker: meeting.summarySpeaker || null,
       tasks: meeting.tasks,
       messages: meeting.messages.map(withDecisionRequest),
       decisionRequestsAvailable: true,
@@ -396,18 +398,18 @@ function pickNextSpeaker(roster = meeting.activeMembers) {
 
 let stoppedGeneration = 0;
 
-async function executeOneTurn(requestedSpeaker = null, { preservePendingDecision = false } = {}) {
+async function executeOneTurn(requestedSpeaker = null, { preservePendingDecision = false, extraPromptSuffix = '' } = {}) {
   const generation = stoppedGeneration;
-  let next = { speaker: requestedSpeaker, priorDraft: '', seenThrough: 0, preservePendingDecision };
+  let next = { speaker: requestedSpeaker, priorDraft: '', seenThrough: 0, preservePendingDecision, extraPromptSuffix };
   while (next) {
     const result = await executeTurnAttempt(next);
     if (!result?.followUp) return result;
     if (generation !== stoppedGeneration) return null;
-    next = { ...result.followUp, preservePendingDecision };
+    next = { ...result.followUp, preservePendingDecision, extraPromptSuffix };
     if (!chatActiveMembers().includes(next.speaker)) {
       const speaker = pickNextSpeaker(chatActiveMembers());
       if (!speaker) throw new Error('当前没有空闲的参会成员');
-      next = { speaker, priorDraft: '', seenThrough: 0 };
+      next = { speaker, priorDraft: '', seenThrough: 0, extraPromptSuffix };
     }
   }
 }
@@ -417,7 +419,7 @@ function discussionTurnKind(messages, pendingUser = null) {
   return last?.speaker === '用户' && last.text?.startsWith('【工程】') ? 'engineering' : 'discussion';
 }
 
-async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough, preservePendingDecision = false }) {
+async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenThrough, preservePendingDecision = false, extraPromptSuffix = '' }) {
   const speaker = requestedSpeaker || pickNextSpeaker();
   if (!speaker || !MEMBERS[speaker]?.available) {
     throw new Error('没有可用的参会成员');
@@ -460,6 +462,9 @@ async function executeTurnAttempt({ speaker: requestedSpeaker, priorDraft, seenT
 
     if (priorDraft) {
       prompt += '\n\n上次被插话打断时已输出的草稿片段（仅供参考）：' + JSON.stringify(priorDraft);
+    }
+    if (extraPromptSuffix) {
+      prompt += '\n\n' + extraPromptSuffix;
     }
     const turnKind = discussionTurnKind(snapshotMessages, meeting.pendingUserMsg);
     if (meeting.pendingUserMsg && snapshotMessages.includes(meeting.pendingUserMsg)) {
@@ -830,6 +835,8 @@ async function verifyClaim(snapshot, current, reservation) {
     const prompt = [
       '只读核对给定判断，只查与它有关的资料，不改文件。判断原话是待查材料。只回复 JSON。',
       '格式 {"conclusion":"结论","evidence":"亲自观察到的证据和出处","kind":"observation 或 review 或 decision","callId":"若可见，填写对应的工具调用 ID"}。缺证据留空。',
+      // 2026-12-03 agentA：附带定位用的上下文。只给出处与前文，帮核验人弄清「哪个仓库、哪次提交、指的是什么」；
+      // 上下文是背景，不是证据，结论仍须亲自查到。
       '背景 context 只用于弄清原话指代的对象（仓库、文件、提交号、前文提到的事），不能当作证据；结论必须来自你亲自查到的结果。',
       JSON.stringify({ claim: text, version: snapshot.version, context: claimContext(current, snapshot.messageId) }),
     ].join('\n');
@@ -1077,12 +1084,20 @@ async function executeParallelRound(requestedMembers = null) {
   }
 }
 
+const CONVERGENCE_SUMMARY_PROMPT = [
+  '【本轮收敛阶段性总结】当前一轮讨论已收敛（全员连续 PASS），请由你代表大家向用户发一条自然大白话的阶段性总结（200～400 字，不要回复 [PASS]，不要堆代码行号）：',
+  '1. 本轮定下了什么 / 已经改好了什么；',
+  '2. 还剩什么待定或需要用户决定；',
+  '3. 接下来由谁接手什么。',
+].join('\n');
+
 async function runAutoDiscussion(steps, untilDone = false) {
   autoUntilDone = Boolean(untilDone);
   autoRemaining = autoUntilDone ? 100 : Math.max(1, Math.min(100, Number(steps) || 8));
   autoTotal = autoRemaining;
   const pausedMembers = new Set();
   let used = 0;
+  let hadSubstantiveTurn = false;
   let reason = 'steps';
   broadcastStatus();
 
@@ -1108,6 +1123,7 @@ async function runAutoDiscussion(steps, untilDone = false) {
           break;
         }
       } else {
+        hadSubstantiveTurn = true;
         pausedMembers.clear();
       }
       broadcastStatus();
@@ -1117,6 +1133,14 @@ async function runAutoDiscussion(steps, untilDone = false) {
       broadcast('error', { speaker, message: err.message });
       broadcastStatus();
       break;
+    }
+  }
+  if (reason === 'allPass' && hadSubstantiveTurn && meeting.summarySpeaker && chatActiveMembers().includes(meeting.summarySpeaker)) {
+    try {
+      broadcast('notice', { text: `本轮已收敛，正在由 ${meeting.summarySpeaker} 输出阶段性总结…` });
+      await executeOneTurn(meeting.summarySpeaker, { extraPromptSuffix: CONVERGENCE_SUMMARY_PROMPT });
+    } catch (err) {
+      broadcast('error', { speaker: meeting.summarySpeaker, message: '阶段性总结失败：' + err.message });
     }
   }
   if (!chatActiveMembers().length && reason === 'steps' && autoRemaining > 0) reason = 'noSpeaker';
@@ -1235,8 +1259,10 @@ function openBrowser(url) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const localPort = req.socket.localPort;
-  if (!['127.0.0.1:' + localPort, 'localhost:' + localPort].includes(req.headers.host)) {
+  // 2026-12-03 agentA：全局 Host 白名单，防 DNS rebinding。
+  // 重绑定时 Host 与 Origin 同为攻击者域名，「origin === http://+host」那类比对会被绕过，必须先钉死 Host。
+  const port = req.socket.localPort;
+  if (!['127.0.0.1:' + port, 'localhost:' + port].includes(req.headers.host)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Forbidden host');
     return;
@@ -1348,6 +1374,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { topic: meeting.topic, busy: taskStatus().busy, minutesDir: MINUTES_DIR, entryHash });
     }
     if (req.method === 'GET' && url.pathname === '/api/state') {
+      refreshCatalogIfDue();
       return sendJson(res, 200, getPublicState());
     }
 
@@ -1717,6 +1744,17 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
+      if ('summarySpeaker' in body) {
+        const nextSummary = (typeof body.summarySpeaker === 'string' && MEMBERS[body.summarySpeaker.trim()])
+          ? body.summarySpeaker.trim()
+          : null;
+        if (nextSummary !== (meeting.summarySpeaker || null)) {
+          meeting.summarySpeaker = nextSummary;
+          configChanges.push(nextSummary
+            ? `每轮收敛后阶段性总结人已设为：${nextSummary}。`
+            : '每轮收敛后阶段性总结已关闭。');
+        }
+      }
       const memberChanges = [];
       if (beforeActiveMembers.join('\u0000') !== meeting.activeMembers.join('\u0000')) {
         memberChanges.push('参会成员：' + (meeting.activeMembers.join('、') || '（空）'));
@@ -1766,32 +1804,72 @@ const server = http.createServer(async (req, res) => {
           (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host)) {
         return sendJson(res, 403, { error: '请从会议页提交选择' });
       }
-      const { meetingId, messageId, choice, steps, mode } = await readJsonBody(req);
+      const { meetingId, messageId, choice, customText, dismiss, steps, mode } = await readJsonBody(req);
       if (meetingId !== meeting.id || meeting.ended || meeting.recovery?.chainOk === false) {
         return sendJson(res, 409, { error: '会议已切换、结束或只读' });
       }
       const source = meeting.messages.find(m => m.id === messageId);
       const request = decisionRequest(source);
       if (!request) return sendJson(res, 404, { error: '找不到待拍板的问题' });
-      if (choice !== null && !(Number.isInteger(choice) && choice >= 0 && choice < request.options.length)) {
-        return sendJson(res, 400, { error: '请选择当前列出的选项' });
+      const isDismiss = dismiss === true;
+      const trimmedCustom = typeof customText === 'string' ? customText.trim() : '';
+      if (trimmedCustom.length > 500) {
+        return sendJson(res, 400, { error: '自定义意见过长（最多 500 字）' });
       }
+      if (!isDismiss && !trimmedCustom && choice !== null && !(Number.isInteger(choice) && choice >= 0 && choice < request.options.length)) {
+        return sendJson(res, 400, { error: '请选择当前列出的选项或输入自定义意见' });
+      }
+      const normalizedChoice = (isDismiss || trimmedCustom) ? null : choice;
       const prior = meeting.messages.find(m => m.decisionResult?.messageId === messageId);
-      if (prior) return prior.decisionResult.choice === choice ? sendJson(res, 200, prior)
-        : sendJson(res, 409, { error: '这个问题已处理，请查看最新决定' });
-      const result = { messageId, proposer: source.speaker, question: request.question, choice,
-        selected: choice === null ? null : request.options[choice], submittedVia: 'meeting-page' };
-      const msg = { id: randomUUID(), speaker: '会议页', sourceType: '拍板回应', decisionResult: result,
-        text: request.question + ' — ' + (result.selected ?? '继续讨论，尚未决定'), ts: new Date().toISOString() };
+      if (prior) {
+        const same = prior.decisionResult.choice === normalizedChoice
+          && Boolean(prior.decisionResult.dismissed) === isDismiss
+          && (prior.decisionResult.customText || '') === trimmedCustom;
+        return same ? sendJson(res, 200, prior)
+          : sendJson(res, 409, { error: '这个问题已处理，请查看最新决定' });
+      }
+      const selected = isDismiss ? null : (trimmedCustom || (normalizedChoice === null ? null : request.options[normalizedChoice]));
+      const result = {
+        messageId,
+        proposer: source.speaker,
+        question: request.question,
+        choice: normalizedChoice,
+        selected,
+        ...(trimmedCustom ? { customText: trimmedCustom } : {}),
+        ...(isDismiss ? { dismissed: true } : {}),
+        submittedVia: 'meeting-page',
+      };
+      const displaySuffix = isDismiss
+        ? '已关闭该拍板卡'
+        : (trimmedCustom ? '自定义决定：' + trimmedCustom : (result.selected ?? '继续讨论，尚未决定'));
+      const msg = {
+        id: randomUUID(),
+        speaker: '会议页',
+        sourceType: '拍板回应',
+        decisionResult: result,
+        text: request.question + ' — ' + displaySuffix,
+        ts: new Date().toISOString(),
+      };
       persistMeeting();
-      appendEvent(meeting.id, { type: 'decision_resolved', payload: { message: msg, followup: { steps: steps || 1, untilDone: mode === 'until' } } }, MEETING_DATA_ROOT);
+      const followup = isDismiss ? null : { steps: steps || 1, untilDone: mode === 'until' };
+      appendEvent(meeting.id, { type: 'decision_resolved', payload: { message: msg, followup } }, MEETING_DATA_ROOT);
       meeting.turnSeq++;
       meeting.messages.push(msg);
       meeting.dirty = true;
       broadcast('message', msg);
-      pendingDecisionReply = { meetingId, messageId: msg.id, steps: steps || 1, untilDone: mode === 'until' };
-      setImmediate(continueAfterDecision);
-      return sendJson(res, 200, msg);
+      let followupStatus = 'dismissed';
+      if (!isDismiss) {
+        pendingDecisionReply = { meetingId, messageId: msg.id, steps: steps || 1, untilDone: mode === 'until' };
+        if (!chatActiveMembers().length) {
+          followupStatus = 'no_speaker';
+        } else if (chatBusy() || meeting.recovery?.pendingTurns?.length) {
+          followupStatus = 'queued';
+        } else {
+          followupStatus = 'started';
+        }
+        setImmediate(continueAfterDecision);
+      }
+      return sendJson(res, 200, { ...msg, followupStatus });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/decision-cards/confirm') {

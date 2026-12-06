@@ -417,6 +417,9 @@ body { display: flex; overflow: hidden; }
 .pending-decision > strong { color: var(--primary-hover); }
 .decision-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .decision-options button { white-space: normal; text-align: start; overflow-wrap: anywhere; }
+.decision-custom-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+.decision-custom-row input { flex: 1 1 200px; min-width: 140px; padding: 5px 8px; font-size: 13px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+.decision-dismiss-btn { color: var(--muted); }
 
 .review-opening { align-self: flex-start; margin-top: auto; min-height: 44px; }
 .composer-row textarea.review-draft:not(:placeholder-shown) { min-height: clamp(5rem, 19vh, 10rem); line-height: 1.55; }

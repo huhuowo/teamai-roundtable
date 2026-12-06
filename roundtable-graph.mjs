@@ -12,7 +12,8 @@ export function projectRoundtableGraph({ members, events, activeTurnIds = [], re
     if (!node) continue;
     if (event.type === 'turn_start') {
       latest.set(node.id, event.turnId);
-      Object.assign(node, { state: active.has(event.turnId) ? 'running' : 'unconfirmed', since: event.ts, pid: null, turnId: event.turnId });
+      Object.assign(node, { state: active.has(event.turnId) ? 'running' : 'unconfirmed', since: event.ts, pid: null, turnId: event.turnId,
+        taskId: event.payload?.task?.taskId ?? event.payload?.taskId ?? null });
     }
     if (latest.get(node.id) !== event.turnId) continue;
     if (event.type === 'session' && typeof event.payload?.sessionId === 'string') {
@@ -22,7 +23,7 @@ export function projectRoundtableGraph({ members, events, activeTurnIds = [], re
       const { callId } = event.payload;
       const id = JSON.stringify([node.id, event.turnId, callId]);
       children.set(id, {
-        id, type: 'subagent', parentId: node.id, parentCallId: callId, pid: null,
+        id, type: 'subagent', parentId: node.id, parentCallId: callId, pid: null, taskId: node.taskId, turnId: event.turnId,
         state: active.has(event.turnId) ? 'running' : 'unconfirmed', since: event.ts,
       });
     }
@@ -37,7 +38,7 @@ export function projectRoundtableGraph({ members, events, activeTurnIds = [], re
         const id = JSON.stringify([node.id, event.turnId, childId]);
         if (event.type === 'subagent_start') {
           children.set(id, {
-            id, type: 'subagent', parentId: node.id,
+            id, type: 'subagent', parentId: node.id, taskId: node.taskId, turnId: event.turnId,
             threadId: typeof threadId === 'string' ? threadId : null,
             parentCallId: typeof parentCallId === 'string' ? parentCallId : null,
             pid: null, role: role ?? null, modelReported: modelReported ?? null,

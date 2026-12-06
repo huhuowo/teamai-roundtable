@@ -20,6 +20,7 @@ const runner = [
   'import { existsSync } from "node:fs";',
   'export const MEMBERS = Object.fromEntries(["agentA","agentB","agentC"].map(id => [id, {available:true}]));',
   'export const createDefaultMemberSettings = () => ({});',
+  'export const refreshCatalogIfDue = () => {};',
   'export const buildMeetingPrompt = () => "";',
   'export async function runMemberTurn({ member, prompt }) {',
   '  if (prompt.includes("你收到了一张圆桌任务卡")) {',
