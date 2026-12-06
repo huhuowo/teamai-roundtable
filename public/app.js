@@ -33,6 +33,34 @@ function el(tag, className, text) {
   return node;
 }
 
+// 重新交办按钮的共享状态：按「会议|任务」加锁，按派发轮次判过期。
+// 连问两次「卡在哪」会生成两个按钮，必须一起联动，否则第二个还能再发一次请求。
+const redispatchRegistry = [];
+const redispatchLocks = new Map();
+
+function syncRedispatchButtons() {
+  for (let i = redispatchRegistry.length - 1; i >= 0; i--) {
+    if (!redispatchRegistry[i].btn.isConnected) redispatchRegistry.splice(i, 1);
+  }
+  for (const item of redispatchRegistry) {
+    const lock = redispatchLocks.get(item.key);
+    // 没有锁，或按钮属于更晚的派发轮次：都是「这一轮还没发过」，可以点。
+    if (!lock || item.round > lock.round) {
+      item.btn.disabled = false;
+      item.btn.textContent = '重新交办';
+    } else if (lock.state === 'sending') {
+      item.btn.disabled = true;
+      item.btn.textContent = '交办中';
+    } else if (item.round < lock.round) {
+      item.btn.disabled = true;
+      item.btn.textContent = '已过期';
+    } else {
+      item.btn.disabled = true;
+      item.btn.textContent = '已排队';
+    }
+  }
+}
+
 function showToast(text) {
   const t = $('toast');
   if (!t) return;
@@ -513,11 +541,21 @@ function appendMessage(msg) {
   scrollIfPinned(pinned, !replacesDraft);
 }
 
-function appendNotice(text, isConflict = false) {
+function appendNotice(text, isConflict = false, actions = null) {
   const chat = $('chat');
   if (!chat) return;
   const pinned = isNearBottom(chat);
-  chat.appendChild(el('div', isConflict ? 'conflict-row' : 'notice-row', text));
+  const row = el('div', isConflict ? 'conflict-row' : 'notice-row', text);
+  const buttons = [];
+  for (const action of actions || []) {
+    const btn = el('button', 'btn btn-sm', action.label);
+    btn.addEventListener('click', () => action.onClick?.(btn));
+    buttons.push([action, btn]);
+    row.appendChild(btn);
+  }
+  // 先入页面再登记：登记时的同步会剔除未挂载的按钮，顺序反了按钮就永远拿不到锁。
+  chat.appendChild(row);
+  for (const [action, btn] of buttons) action.register?.(btn);
   scrollIfPinned(pinned);
 }
 
@@ -1449,6 +1487,28 @@ function bindUI() {
     } catch (error) { showToast(error.message); }
     finally { submittingTask=false; }
   };
+  // 退回后同卡重派：服务端按新 dispatchId 判 undispatched，成功即入队，等执行人接手。
+  // 同一 (会议, 任务) 的锁按派发轮次共享：新轮次一动，旧回执上的按钮全部作废，避免连点或双开。
+  const redispatchTask = async (meetingId, taskId, round, btn) => {
+    if (!meetingId || !taskId) return;
+    const key = meetingId + '|' + taskId;
+    const lock = redispatchLocks.get(key);
+    // 只挡同一轮：同轮已在途/已排队就拒绝；任务再次退回、轮次变新时放行。
+    if (lock && !(round > lock.round)) return;
+    redispatchLocks.set(key, { round, state: 'sending' });
+    syncRedispatchButtons();
+    try {
+      await api('/api/meeting/tasks/dispatch', { meetingId, taskId });
+      // 锁的轮次保持为发起这一轮：点的那只显示「已排队」，更早的按钮显示「已过期」。
+      redispatchLocks.set(key, { round, state: 'queued' });
+      syncRedispatchButtons();
+      showToast('已重新交办，等执行人接手');
+    } catch (error) {
+      redispatchLocks.delete(key);
+      syncRedispatchButtons();
+      showToast(error.message);
+    }
+  };
   const sendMessage = async () => {
     const input = $('msgInput');
     const text = (input.value || '').trim();
@@ -1462,7 +1522,16 @@ function bindUI() {
       if (['awaiting_user', 'writeback_pending'].includes(task.status)) return openTaskAction(state.meeting.id, task);
       const labels = { assigned: '等待交付', review: '等待审核', returned: '已退回', accepted: '已验收', writeback_conflict: '写回冲突', writeback_unconfirmed: '写回待核对' };
       const result = task.review?.reason || task.evidence?.changes || (typeof task.evidence === 'string' ? task.evidence : '');
-      appendNotice(task.title + ' · ' + (labels[task.status] || task.status) + (result ? ' · ' + result : ''));
+      const round = Number(task.dispatchId ?? task.revision ?? 0) || 0;
+      const key = state.meeting.id + '|' + task.id;
+      const actions = task.status === 'returned'
+        ? [{
+          label: '重新交办',
+          register: (btn) => { redispatchRegistry.push({ key, round, btn }); syncRedispatchButtons(); },
+          onClick: (btn) => redispatchTask(state.meeting.id, task.id, round, btn),
+        }]
+        : null;
+      appendNotice(task.title + ' · ' + (labels[task.status] || task.status) + (result ? ' · ' + result : ''), false, actions);
       return;
     }
     input.value = '';
