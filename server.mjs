@@ -320,6 +320,10 @@ function scheduleAutoExit(reason, delayMs) {
   if (exitTimer) clearTimeout(exitTimer);
   exitTimer = setTimeout(() => {
     if (sseClients.size > 0 || shuttingDown) return;
+    if (taskStatus().busy || inboxTickets.size > 0) {
+      scheduleAutoExit(reason, Math.max(delayMs, 15000));
+      return;
+    }
     gracefulShutdown(reason);
   }, delayMs);
 }
@@ -793,7 +797,7 @@ function parseBlindReview(text, candidates) {
     const tradeoff = row?.tradeoff;
     const benefit = clean(tradeoff?.benefit);
     const cost = clean(tradeoff?.cost);
-    if (!Array.isArray(row?.hardVeto) || row.hardVeto.length > 3 || !benefit || !cost ||
+    if (!Array.isArray(row?.hardVeto) || row.hardVeto.length > 8 || !benefit || !cost ||
         !['support', 'oppose', 'mixed'].includes(tradeoff.stance)) return null;
     const hardVeto = row.hardVeto.map(item => {
       const issue = clean(item?.issue);
@@ -898,7 +902,7 @@ async function executeBlindRound(stage, question, parentRoundId = null) {
   ].join('\n\n') : [
     '独立盲评。只看给定议题与匿名提案。不查阅其他评审、会议历史或提案作者。',
     '每个候选编号恰好评一次。逐案区分待核验硬伤与软取舍。禁止给总分、推荐排名或折中合并。',
-    '只输出 JSON：{"reviews":[{"id":"P1","hardVeto":[{"issue":"可核验的硬伤","evidence":"证据或可独立复现的方法"}],"tradeoff":{"benefit":"最关键收益","cost":"最关键代价","stance":"support、oppose 或 mixed 三选一"}}]}。无硬伤报告则 hardVeto 填空数组。',
+    '只输出 JSON：{"reviews":[{"id":"P1","hardVeto":[{"issue":"可核验的硬伤","evidence":"证据或可独立复现的方法"}],"tradeoff":{"benefit":"最关键收益","cost":"最关键代价","stance":"support、oppose 或 mixed 三选一"}}]}。每个提案 hardVeto 最多 8 条（优先留最致命项），无硬伤则填空数组。',
     JSON.stringify({ question: proposal.question, candidates: proposal.candidates }),
   ].join('\n\n');
   let submitted = 0;
@@ -919,7 +923,10 @@ async function executeBlindRound(stage, question, parentRoundId = null) {
     }));
     if (controller.signal.aborted || meeting !== current) return;
     if (outcomes.some(item => item.status !== 'fulfilled')) {
-      broadcast('notice', { text: '盲轮未收齐有效答卷，本轮内容未公开。' });
+      const reasons = outcomes
+        .map((item, idx) => item.status === 'rejected' ? `${targets[idx]}（${item.reason?.message || '未知错误'}）` : null)
+        .filter(Boolean);
+      broadcast('notice', { text: '盲轮未收齐有效答卷，本轮内容未公开。失败项：' + reasons.join('；') });
       return;
     }
     const answers = outcomes.map(item => item.value);

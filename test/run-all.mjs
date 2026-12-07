@@ -22,6 +22,7 @@ const suites = [
   'frontend-scope.test.mjs',
   'claude-context.test.mjs',
   'agy-context.test.mjs',
+  'roundtable-auto.test.mjs',
 ];
 
 let passed = 0;
