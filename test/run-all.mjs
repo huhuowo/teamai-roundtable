@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const suites = [
+  'engineering.test.mjs',
   'turn-timeout.test.mjs',
   'decision-request.test.mjs',
   'decision-followup.test.mjs',

@@ -465,7 +465,7 @@ export function readAgyContextUsage(sessionId, model, brainRoot = AGY_BRAIN_ROOT
   return missing;
 }
 
-function parseDshJsonl(stdout) {
+function parseDshJsonl(stdout, strict = false) {
   let sessionId = null;
   let finalText = '';
   const assistantChunks = [];
@@ -496,7 +496,7 @@ function parseDshJsonl(stdout) {
       // skip
     }
   }
-  const text = (finalText || assistantChunks.join('') || stdout).trim();
+  const text = (finalText || assistantChunks.join('') || (strict ? '' : stdout)).trim();
   return { sessionId, text };
 }
 
@@ -914,11 +914,17 @@ export async function runMemberTurn({
   turnKind = 'discussion',
   onEvent = null,
   turnId = null,
+  requireSessionProof = false,
 }) {
   // 显式传入优先；否则任务卡回合 25 分钟，其余 10 分钟
   const timeoutMs = explicitTimeoutMs ?? ((turnKind === 'task' || turnKind === 'engineering') ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
   const started = Date.now();
   const def = MEMBERS[member];
+  function confirmTurn(code, parsed) {
+    if (!requireSessionProof) return;
+    if (code !== 0 || parsed.isError || !parsed.text || !parsed.sessionId ||
+        (sessionId && parsed.sessionId !== sessionId)) throw Error('缺少有效会话回执或进程失败');
+  }
   if (!def || !def.available) throw new Error(`暂不支持该成员: ${member}`);
   const emit = createEventEmitter(member, onEvent, turnId);
 
@@ -953,6 +959,7 @@ export async function runMemberTurn({
       onLine: makeCodexLineWatcher(emit),
     });
     const parsed = parseCodexJsonl(stdout);
+    confirmTurn(code, parsed);
     if (code !== 0 || !parsed.text) {
       throw new Error(code === 0 ? `${member} CLI 未返回正文` : `${member} CLI 运行失败（退出码 ${code}）`);
     }
@@ -979,6 +986,7 @@ export async function runMemberTurn({
     // argv 硬门限：dsh 的 prompt 只能走命令行，超长会以「文件名或扩展名太长」静默失败
     const shrunk = shrinkPromptForArgv(prompt);
     if (shrunk.omitted > 0) {
+      if (requireSessionProof) throw Error('任务过长，请改用本地材料路径');
       emit('note', { kind: 'prompt_folded', omitted: shrunk.omitted, limit: DSH_MAX_PROMPT_CHARS });
     }
     const dshPrompt = shrunk.text;
@@ -1020,7 +1028,8 @@ export async function runMemberTurn({
           }
         }),
       });
-      const parsed = parseDshJsonl(stdout);
+      const parsed = parseDshJsonl(stdout, requireSessionProof);
+      confirmTurn(code, parsed);
       if (code !== 0 && !parsed.text) {
         throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
       }
@@ -1042,6 +1051,7 @@ export async function runMemberTurn({
     // agy -p 同样走 argv，暂复用 28000 硬门限防 32767 崩溃（stream-json stdin 输入事件名待后续核实）
     const shrunk = shrinkPromptForArgv(prompt);
     if (shrunk.omitted > 0) {
+      if (requireSessionProof) throw Error('任务过长，请改用本地材料路径');
       emit('note', { kind: 'prompt_folded', omitted: shrunk.omitted, limit: DSH_MAX_PROMPT_CHARS });
     }
     const agyPrompt = shrunk.text;
@@ -1087,6 +1097,7 @@ export async function runMemberTurn({
       }),
     });
     const parsed = parseAgyJson(stdout);
+    confirmTurn(code, parsed);
     if (code !== 0 && !parsed.text) {
       throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
     }
@@ -1144,6 +1155,7 @@ export async function runMemberTurn({
       }),
     });
     const parsed = parseClaudeJson(stdout);
+    confirmTurn(code, parsed);
     if (!parsed.text && claudeState.texts.length) parsed.text = claudeState.texts.join('\n\n').trim();
     if ((code !== 0 || parsed.isError) && !parsed.text) {
       throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || '').slice(-400) || '无正文输出'}`);
