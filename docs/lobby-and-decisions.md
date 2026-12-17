@@ -71,7 +71,7 @@
 4. Codex 席位显示「1.5x 快速档」时，请在**新开测试桌、该席位首次发言之前**勾选，再发一轮短消息。若 CLI 会话日志可读，用该次调用的 `thread_settings.service_tier` 确认实际档位，`priority` 表示快速档。Codex 在建线程时写定档位，续聊沿用建线程时的档位。用 `default` 建的线程，续聊会保留 `default`；用 `priority` 建的线程，续聊会保留 `priority`。恢复同一场会议后再发一条消息，可以核对档位是否延续。
 5. 「上下文」读数和本场「累计用量」是两套口径。不同 CLI 暴露的字段不同，某一席累计用量缺省，或 DeepSeek DSH 显示「暂无数据」，都属于上游能力边界。
 
-只配一个席位的最小 `roundtable.config.json` 示例（`workspace` 换成自己的测试目录；CLI 不在 PATH 上时再加 `bin`）：
+只配一个席位的最小 `roundtable.config.json` 示例（`workspace` 换成自己的测试目录；入口位置见[运行器配置表](../README.md#快速开始)）：
 
 ```json
 {
