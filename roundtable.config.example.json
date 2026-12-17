@@ -1,15 +1,39 @@
 {
-  "$comment": "复制为 roundtable.config.json 再按本机填写。路径可写绝对路径、相对本文件的路径或 ~ 开头。runner 只能是 codex / dsh / agy / claude。",
+  "$comment": "复制为 roundtable.config.json 再按本机填写。路径可写绝对路径、相对本文件的路径或 ~ 开头。runner 只能是 codex / dsh / agy / claude。严禁写入明文 API Key，一律只写 apiKeyEnv 环境变量名。",
   "sharedDir": null,
   "minutesDir": "./data/minutes",
   "stickerDir": null,
+  "codexProviders": {
+    "relay1": {
+      "displayName": "示例 Codex 第三方网关",
+      "baseURL": "https://api.example.com/v1",
+      "wireApi": "responses",
+      "apiKeyEnv": "RELAY_GPT_API_KEY",
+      "isThirdPartyRelay": true,
+      "models": [
+        { "id": "gpt-6.3-astra", "name": "gpt-6.3-astra" }
+      ]
+    }
+  },
+  "piProviders": {
+    "relay-ds": {
+      "displayName": "示例 DSH 第三方网关",
+      "baseURL": "https://api.example.com/v1",
+      "api": "openai-completions",
+      "apiKeyEnv": "RELAY_DS_API_KEY",
+      "isThirdPartyRelay": true,
+      "models": [
+        { "id": "deepseek-chat", "name": "deepseek-chat" }
+      ]
+    }
+  },
   "members": [
     {
       "id": "agentA", "runner": "claude", "role": "Claude Code", "badge": "A",
       "workspace": "~/agents/agentA"
     },
     {
-      "id": "agentB", "runner": "codex", "role": "Codex CLI", "badge": "B",
+      "id": "agentB", "runner": "codex", "role": "Codex CLI（官方）", "badge": "B",
       "workspace": "~/agents/agentB"
     },
     {
@@ -21,6 +45,15 @@
       "id": "agentD", "runner": "dsh", "role": "DeepSeek DSH", "badge": "D",
       "workspace": "~/agents/agentD",
       "bin": "~/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    },
+    {
+      "id": "agentRelay", "runner": "codex", "role": "Codex 第三方中转（硬隔离）", "badge": "R",
+      "workspace": "~/agents/relay-sandbox",
+      "modelProvider": "relay1",
+      "defaultModel": "gpt-6.3-astra",
+      "isThirdPartyRelay": true,
+      "sandboxMode": "read-only",
+      "enabledByDefault": false
     }
   ]
 }

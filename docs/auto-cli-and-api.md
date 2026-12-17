@@ -183,3 +183,13 @@ node roundtable-auto.mjs minutes --room main --out-json ./handoff.json --json
 | `POST /api/meeting/save` | 立即保存 Markdown 纪要，返回 `{ ok: true, savedPath }` |
 | `POST /api/meeting/end` | 空闲时正式结束本场会议 |
 | `POST /api/shutdown?keepRecoverable=1` | 升级或重启前保留恢复点停机 |
+| `GET /api/catalog` | 读取脱敏 API 渠道目录（`codexProviders` / `piProviders`，仅返回 `apiKeyEnv` 与是否就绪布尔值）及成员列表 |
+| `POST /api/catalog/providers` | 实时登记/更新外部 API 渠道（`kind`: `codexProviders` / `piProviders`；严禁提交明文密钥，只存环境变量名 `apiKeyEnv`） |
+| `DELETE /api/catalog/providers/<kind>/<id>` | 删除外部 API 渠道（若仍被席位引用返回 `409`） |
+| `POST /api/catalog/members` | 实时添加或更新圆桌席位（支持扩展至 6+ 席并发；同 runner 自动继承本机路径；第三方中转自动收紧为 `read-only` 或 `workspace-write` 硬隔离） |
+| `DELETE /api/catalog/members/<id>` | 实时移除闲置席位（发言或排队中返回 `409`；保留历史发言记录） |
+
+### 第三方中转硬隔离说明（v3.3）
+
+- 凡使用第三方中转渠道的席位（`codex` 席位指定非 `openai` 的 `modelProvider`、`dsh` 席位命中 `piProviders` 模型、或成员配置声明 `isThirdPartyRelay: true`），配置层与运行期双重强制禁绝 `danger-full-access`，只允许 `read-only`（默认）或 `workspace-write`，不再附加共享目录 `--add-dir`，并在 DSH 中转子进程内剥离官方 `DEEPSEEK_API_KEY`。
+- `codex` 运行器支持按席位传入 `-c model_provider="<id>"` 与内联 provider 参数，同一张圆桌内可同时容纳官方席位与多个第三方中转席位并发讨论。

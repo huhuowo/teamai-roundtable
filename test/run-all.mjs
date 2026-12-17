@@ -24,6 +24,8 @@ const suites = [
   'claude-context.test.mjs',
   'agy-context.test.mjs',
   'roundtable-auto.test.mjs',
+  'relay-isolation.test.mjs',
+  'live-catalog-seats.test.mjs',
 ];
 
 let passed = 0;

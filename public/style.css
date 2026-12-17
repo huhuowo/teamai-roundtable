@@ -437,3 +437,31 @@ body { display: flex; overflow: hidden; }
 
 /* 2026-12-06 agentD：1.5x 快速档开关行 */
 .member-fast { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: var(--type-caption); color: var(--muted); cursor: pointer; }
+
+/* 2026-12-17 v3.3：中转硬隔离徽章 + 动态 API 目录与席位管理 */
+.sandbox-badge {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border);
+  white-space: nowrap;
+}
+.member-remove-btn {
+  margin-left: 4px; border: none; background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 14px; line-height: 1; padding: 2px 4px; border-radius: 4px;
+}
+.member-remove-btn:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
+.member-remove-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.catalog-subhead { font-size: var(--type-caption); font-weight: 600; color: var(--muted); margin: 4px 0 6px; }
+.catalog-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.catalog-card {
+  padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface-soft); font-size: 12px; display: flex; flex-direction: column; gap: 3px;
+}
+.catalog-card-top { display: flex; align-items: center; gap: 6px; }
+.catalog-env-ok { color: var(--success-text); font-size: 11px; }
+.catalog-env-miss { color: var(--danger); font-size: 11px; }
+.catalog-form { display: flex; flex-direction: column; gap: 6px; }
+.catalog-form input, .catalog-form select {
+  width: 100%; font-size: 12px; padding: 4px 6px;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text);
+}
+.catalog-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }

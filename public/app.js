@@ -705,7 +705,31 @@ function renderMembers() {
     top.appendChild(chk);
     top.appendChild(createAvatarEl(id, m.badge, m.color));
     top.appendChild(el('span', 'member-name', id));
+    if (m.isThirdPartyRelay || (m.sandboxMode && m.sandboxMode !== 'danger-full-access')) {
+      const sbText = m.sandboxMode === 'workspace-write'
+        ? (m.isThirdPartyRelay ? '中转·工作区' : '工作区沙箱')
+        : (m.isThirdPartyRelay ? '中转·只读' : '只读沙箱');
+      const badge = el('span', 'sandbox-badge', sbText);
+      badge.title = m.permissionSummary || sbText;
+      top.appendChild(badge);
+    }
     top.appendChild(el('span', 'member-meta', formatModelLabel(setting.model, null)));
+    const rmBtn = el('button', 'member-remove-btn', '×');
+    rmBtn.type = 'button';
+    rmBtn.title = `移除席位 ${id}`;
+    rmBtn.disabled = Boolean((state.activeSpeakers || []).includes(id) || (state.activeTaskMembers || []).includes(id));
+    rmBtn.addEventListener('click', async () => {
+      if (!confirm(`确认从圆桌移除席位「${id}」？历史发言记录会保留。`)) return;
+      rmBtn.disabled = true;
+      try {
+        await apiDelete(`/api/catalog/members/${encodeURIComponent(id)}`);
+        showToast(`已移除席位：${id}`);
+      } catch (err) {
+        rmBtn.disabled = false;
+        showToast(err.message);
+      }
+    });
+    top.appendChild(rmBtn);
     card.appendChild(top);
     card.appendChild(contextBar(id, setting.model || m.defaultModel));
 
@@ -723,7 +747,7 @@ function renderMembers() {
         for (const p of list) {
           const opt = document.createElement('option');
           opt.value = p;
-          opt.textContent = `思考:${p}`;
+          opt.textContent = p === 'persistent' ? '思考:持续(persistent)' : `思考:${p}`;
           if (p === chosen) opt.selected = true;
           sel.appendChild(opt);
         }
@@ -770,9 +794,8 @@ function renderMembers() {
       }
       card.appendChild(ctrl);
     }
-    // 2026-12-06 agentD：1.5x 快速档只对 Codex 席位开放（service_tier=fast → priority）。
-    // 会更快也更费额度，所以默认关，用户自己勾。
-    if (m.runner === 'codex') {
+    // 2026-12-06 agentD：1.5x 快速档只对官方 Codex 席位开放（第三方中转隐藏）。
+    if (m.runner === 'codex' && !m.isThirdPartyRelay) {
       const fastRow = el('label', 'member-fast');
       const fastBox = document.createElement('input');
       fastBox.type = 'checkbox';
@@ -781,7 +804,7 @@ function renderMembers() {
         fastBox.disabled = true;
         try {
           await api('/api/meeting/config', { memberSettings: { [id]: { ...setting, fast: fastBox.checked } } });
-          showToast(fastBox.checked ? '已开启 1.5x 快速档：仅新开会话生效，续聊沿用原档位' : '已关闭快速档');
+          showToast(fastBox.checked ? '已开启快速档（6.3 为 2x / 旧版 1.5x）：仅新开会话生效，续聊沿用原档位' : '已关闭快速档');
         } catch (err) {
           fastBox.checked = !fastBox.checked;
           showToast(err.message);
@@ -790,7 +813,7 @@ function renderMembers() {
         }
       });
       fastRow.appendChild(fastBox);
-      fastRow.appendChild(el('span', null, '1.5x 快速档（仅新会话生效，更快，额度消耗更高）'));
+      fastRow.appendChild(el('span', null, '快速档（6.3 为 2x / 旧版 1.5x，仅新会话生效，更快，额度消耗更高）'));
       card.appendChild(fastRow);
     }
     box.appendChild(card);
@@ -1158,6 +1181,7 @@ function applyFullState(nextState) {
   tag.title = id;
   renderMembers();
   renderSummarySpeakerSelect();
+  renderCatalog();
 
   const chat = $('chat');
   chat.innerHTML = '';
@@ -1351,6 +1375,7 @@ function connectSSE() {
     renderBlindDecision();
     renderMembers();
     renderSummarySpeakerSelect();
+    renderCatalog();
     scheduleProgressRefresh();
   });
   es.addEventListener('reset', (e) => {
@@ -1850,8 +1875,111 @@ async function refreshQuota() {
   }
 }
 
+async function apiDelete(path) {
+  const res = await fetch(path, { method: 'DELETE' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function renderCatalog() {
+  const list = $('providerList');
+  const badge = $('catalogBadge');
+  if (!list || !state) return;
+  const cat = state.catalog || { codexProviders: [], piProviders: [] };
+  const allProviders = [...(cat.codexProviders || []), ...(cat.piProviders || [])];
+  if (badge) badge.textContent = `${allProviders.length} 渠 · ${Object.keys(state.members || {}).length} 席`;
+  list.innerHTML = '';
+  if (!allProviders.length) {
+    list.appendChild(el('div', 'muted', '暂无已登记的外部 API 渠道'));
+    return;
+  }
+  for (const p of allProviders) {
+    const card = el('div', 'catalog-card');
+    const top = el('div', 'catalog-card-top');
+    const kindLabel = p.kind === 'codexProviders' ? 'Codex' : 'DSH';
+    top.appendChild(el('strong', null, `${p.displayName} (${p.id})`));
+    top.appendChild(el('span', 'sandbox-badge', kindLabel));
+    const rm = el('button', 'member-remove-btn', '×');
+    rm.type = 'button';
+    rm.style.marginLeft = 'auto';
+    rm.title = `删除渠道 ${p.id}`;
+    rm.addEventListener('click', async () => {
+      if (!confirm(`确认删除 API 渠道「${p.id}」？`)) return;
+      try {
+        await apiDelete(`/api/catalog/providers/${encodeURIComponent(p.kind)}/${encodeURIComponent(p.id)}`);
+        showToast(`已删除渠道：${p.id}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    top.appendChild(rm);
+    card.appendChild(top);
+    card.appendChild(el('div', 'muted', p.baseURL));
+    const envRow = el('div', p.hasEnvKey ? 'catalog-env-ok' : 'catalog-env-miss',
+      p.apiKeyEnv ? `环境变量 ${p.apiKeyEnv}：${p.hasEnvKey ? '已就绪' : '未检测到'}` : '未指定环境变量');
+    card.appendChild(envRow);
+    if (p.models?.length) {
+      card.appendChild(el('div', 'muted', `模型：${p.models.map((m) => m.id).join(', ')}`));
+    }
+    list.appendChild(card);
+  }
+}
+
+function bindCatalogUI() {
+  const provForm = $('addProviderForm');
+  if (provForm) {
+    provForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/catalog/providers', {
+          kind: $('provKind').value,
+          id: $('provId').value.trim(),
+          displayName: $('provName').value.trim(),
+          baseURL: $('provUrl').value.trim(),
+          apiKeyEnv: $('provEnv').value.trim(),
+          models: $('provModels').value.trim(),
+          isThirdPartyRelay: true,
+        });
+        provForm.reset();
+        showToast('API 渠道已实时登记（环境变量指针已保存）');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  const seatForm = $('addSeatForm');
+  if (seatForm) {
+    seatForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const runner = $('seatRunner').value;
+      const prov = $('seatProvider').value.trim();
+      const payload = {
+        id: $('seatId').value.trim(),
+        runner,
+        defaultModel: $('seatModel').value.trim() || undefined,
+        workspace: $('seatWorkspace').value.trim() || undefined,
+        sandboxMode: $('seatSandbox').value,
+      };
+      if (prov) {
+        if (runner === 'codex') payload.modelProvider = prov;
+        else if (runner === 'dsh') payload.piProvider = prov;
+        payload.isThirdPartyRelay = prov !== 'openai';
+      }
+      try {
+        await api('/api/catalog/members', payload);
+        seatForm.reset();
+        showToast(`席位「${payload.id}」已实时加入圆桌`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+}
+
 async function init() {
   bindUI();
+  bindCatalogUI();
   const title = $('topicInput');
   title.addEventListener('change', async () => {
     try {

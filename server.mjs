@@ -35,7 +35,7 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { appendEvent, readEvents, recoveryPlan } from './eventlog.mjs';
 import { meetingMetadata, describeRecovery, restoreMeeting } from './meeting-recovery.mjs';
 import { MEMBERS, refreshCatalogIfDue, createDefaultMemberSettings, buildMeetingPrompt, runMemberTurn } from './runners.mjs';
-import { CONFIG } from './config.mjs';
+import { CONFIG, RUNNERS, saveConfig, reloadConfigIfChanged, sanitizeProviderCatalog } from './config.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const entryHash = createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex');
@@ -279,6 +279,32 @@ function broadcastStatus(extra = {}) {
   });
 }
 
+function reconcileMeetingWithMembers(addedIds = [], autoEnableAdded = false) {
+  const validIds = new Set(Object.keys(MEMBERS));
+  meeting.memberOrder = (meeting.memberOrder || []).filter((id) => validIds.has(id));
+  for (const id of Object.keys(MEMBERS)) {
+    if (!meeting.memberOrder.includes(id)) meeting.memberOrder.push(id);
+    if (!meeting.memberSettings[id]) {
+      const m = MEMBERS[id];
+      meeting.memberSettings[id] = { model: m.defaultModel, effort: m.defaultEffort };
+    }
+  }
+  for (const id of Object.keys(meeting.memberSettings || {})) {
+    if (!validIds.has(id)) delete meeting.memberSettings[id];
+  }
+  meeting.activeMembers = (meeting.activeMembers || []).filter((id) => validIds.has(id) && MEMBERS[id]?.available);
+  if (autoEnableAdded) {
+    for (const id of addedIds) {
+      if (validIds.has(id) && MEMBERS[id]?.available && !meeting.activeMembers.includes(id)) {
+        meeting.activeMembers.push(id);
+      }
+    }
+  }
+  if (meeting.summarySpeaker && !validIds.has(meeting.summarySpeaker)) {
+    meeting.summarySpeaker = null;
+  }
+}
+
 function getPublicState() {
   return {
     claimVerificationAvailable: true,
@@ -307,6 +333,8 @@ function getPublicState() {
     // 可执行文件与凭据文件的位置只给服务端用，不下发浏览器
     members: Object.fromEntries(Object.entries(MEMBERS).map(([id, { bin, nodeBin, credentialsFile, ...pub }]) =>
       [id, pub])),
+    // 2026-12-17 v3.3：下发脱敏 API 渠道目录（仅环境变量名与存在性布尔值，零明文密钥）
+    catalog: sanitizeProviderCatalog(CONFIG),
     // 前端链接白名单用：把本机路径映射回 /api/file 等接口（md-renderer.configureRendererPaths）
     paths: { stickerDir: CONFIG.stickerDir, minutesDir: MINUTES_DIR, codeDir: __dirname },
     ...taskStatus(),
@@ -1385,7 +1413,173 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { topic: meeting.topic, busy: taskStatus().busy, minutesDir: MINUTES_DIR, entryHash });
     }
     if (req.method === 'GET' && url.pathname === '/api/state') {
+      if (reloadConfigIfChanged()) reconcileMeetingWithMembers();
       refreshCatalogIfDue();
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/catalog') {
+      if (reloadConfigIfChanged()) reconcileMeetingWithMembers();
+      refreshCatalogIfDue();
+      return sendJson(res, 200, {
+        catalog: sanitizeProviderCatalog(CONFIG),
+        members: Object.fromEntries(Object.entries(MEMBERS).map(([id, { bin, nodeBin, credentialsFile, ...pub }]) => [id, pub])),
+        runners: [...RUNNERS],
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/catalog/providers') {
+      if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) {
+        return sendJson(res, 403, { error: '禁止跨站修改 API 目录' });
+      }
+      const body = await readJsonBody(req);
+      const kind = body.kind === 'codexProviders' || body.kind === 'piProviders' ? body.kind : null;
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!kind || !id) {
+        return sendJson(res, 400, { error: '请提供有效的 kind（codexProviders / piProviders）和渠道 id' });
+      }
+      if ('apiKey' in body || 'api_key' in body || 'secret' in body || 'token' in body) {
+        return sendJson(res, 400, { error: '禁止在目录里提交明文密钥，请填写 apiKeyEnv（系统环境变量名）' });
+      }
+      const rawModels = Array.isArray(body.models)
+        ? body.models
+        : (typeof body.models === 'string' ? body.models.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean) : []);
+      const entry = {
+        displayName: typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim() : id,
+        baseURL: typeof body.baseURL === 'string' ? body.baseURL.trim() : '',
+        apiKeyEnv: typeof body.apiKeyEnv === 'string' && body.apiKeyEnv.trim() ? body.apiKeyEnv.trim() : undefined,
+        isThirdPartyRelay: body.isThirdPartyRelay !== false,
+        models: rawModels.map((m) => (typeof m === 'string' ? { id: m, name: m } : m)),
+      };
+      if (kind === 'codexProviders') {
+        entry.wireApi = typeof body.wireApi === 'string' && body.wireApi.trim() ? body.wireApi.trim() : 'responses';
+      } else {
+        entry.api = typeof body.api === 'string' && body.api.trim() ? body.api.trim() : 'openai-completions';
+      }
+      try {
+        saveConfig((raw) => {
+          if (!raw[kind] || typeof raw[kind] !== 'object') raw[kind] = {};
+          raw[kind][id] = entry;
+          return raw;
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      reconcileMeetingWithMembers();
+      broadcast('config', getPublicState());
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/catalog/providers/')) {
+      if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) {
+        return sendJson(res, 403, { error: '禁止跨站修改 API 目录' });
+      }
+      const rest = url.pathname.slice('/api/catalog/providers/'.length).split('/');
+      const kind = rest[0];
+      const id = decodeURIComponent(rest.slice(1).join('/'));
+      if (!['codexProviders', 'piProviders'].includes(kind) || !id) {
+        return sendJson(res, 400, { error: '无效的渠道路径' });
+      }
+      const inUse = (CONFIG.members || []).find((m) =>
+        (kind === 'codexProviders' && m.modelProvider === id) || (kind === 'piProviders' && m.piProvider === id));
+      if (inUse) {
+        return sendJson(res, 409, { error: `渠道「${id}」仍被席位「${inUse.id}」使用，请先移除或切换该席位` });
+      }
+      try {
+        saveConfig((raw) => {
+          if (raw[kind] && typeof raw[kind] === 'object') delete raw[kind][id];
+          return raw;
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      reconcileMeetingWithMembers();
+      broadcast('config', getPublicState());
+      return sendJson(res, 200, getPublicState());
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/catalog/members') {
+      if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) {
+        return sendJson(res, 403, { error: '禁止跨站增删席位' });
+      }
+      const body = await readJsonBody(req);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const runner = typeof body.runner === 'string' ? body.runner.trim() : '';
+      if (!id || id.length > 32) {
+        return sendJson(res, 400, { error: '席位名称必填（1–32 字）' });
+      }
+      if (!RUNNERS.has(runner)) {
+        return sendJson(res, 400, { error: `runner 必须是 ${[...RUNNERS].join(' / ')}` });
+      }
+      const existingSameRunner = (CONFIG.members || []).find((m) => m.runner === runner);
+      const rawEntry = {
+        id,
+        runner,
+        role: typeof body.role === 'string' && body.role.trim() ? body.role.trim() : `${runner} · ${id}`,
+        color: typeof body.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(body.color.trim()) ? body.color.trim() : '#34d399',
+        badge: typeof body.badge === 'string' && body.badge.trim() ? body.badge.trim().slice(0, 2) : id.slice(-1),
+        workspace: typeof body.workspace === 'string' && body.workspace.trim() ? body.workspace.trim() : undefined,
+        modelProvider: typeof body.modelProvider === 'string' && body.modelProvider.trim() ? body.modelProvider.trim() : undefined,
+        piProvider: typeof body.piProvider === 'string' && body.piProvider.trim() ? body.piProvider.trim() : undefined,
+        defaultModel: typeof body.defaultModel === 'string' && body.defaultModel.trim() ? body.defaultModel.trim() : undefined,
+        defaultEffort: typeof body.defaultEffort === 'string' && body.defaultEffort.trim() ? body.defaultEffort.trim() : undefined,
+        isThirdPartyRelay: body.isThirdPartyRelay === true ? true : undefined,
+        sandboxMode: typeof body.sandboxMode === 'string' && body.sandboxMode.trim() ? body.sandboxMode.trim() : undefined,
+        enabledByDefault: body.enabledByDefault !== false,
+      };
+      // 若同类型 runner 在本机已有 bin / nodeBin / credentialsFile，则自动复用，避免手动重填绝对路径
+      if (existingSameRunner) {
+        if (!rawEntry.bin && existingSameRunner.bin) rawEntry.bin = existingSameRunner.bin;
+        if (!rawEntry.nodeBin && existingSameRunner.nodeBin) rawEntry.nodeBin = existingSameRunner.nodeBin;
+        if (!rawEntry.credentialsFile && existingSameRunner.credentialsFile) rawEntry.credentialsFile = existingSameRunner.credentialsFile;
+      }
+      for (const k of Object.keys(rawEntry)) if (rawEntry[k] === undefined) delete rawEntry[k];
+      const wasExisting = Boolean(MEMBERS[id]);
+      try {
+        saveConfig((raw) => {
+          if (!Array.isArray(raw.members)) raw.members = [];
+          const idx = raw.members.findIndex((m) => m && m.id === id);
+          if (idx >= 0) raw.members[idx] = { ...raw.members[idx], ...rawEntry };
+          else raw.members.push(rawEntry);
+          return raw;
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      reconcileMeetingWithMembers([id], rawEntry.enabledByDefault !== false);
+      if (MEMBERS[id]) {
+        meeting.memberSettings[id] = {
+          model: MEMBERS[id].defaultModel,
+          effort: MEMBERS[id].defaultEffort,
+        };
+      }
+      broadcast('config', getPublicState());
+      return sendJson(res, wasExisting ? 200 : 201, getPublicState());
+    }
+
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/catalog/members/')) {
+      if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) {
+        return sendJson(res, 403, { error: '禁止跨站增删席位' });
+      }
+      const id = decodeURIComponent(url.pathname.slice('/api/catalog/members/'.length)).trim();
+      if (!id || !MEMBERS[id]) {
+        return sendJson(res, 404, { error: `找不到席位：${id}` });
+      }
+      const st = taskStatus();
+      const queued = [...inboxTickets.values()].some((t) => t.delivery?.recipient === id);
+      if ((st.activeSpeakers || []).includes(id) || (st.activeTaskMembers || []).includes(id) || queued) {
+        return sendJson(res, 409, { error: `席位「${id}」正在发言或有排队任务，请等该轮结束后再移除` });
+      }
+      try {
+        saveConfig((raw) => {
+          if (Array.isArray(raw.members)) raw.members = raw.members.filter((m) => m && m.id !== id);
+          return raw;
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      reconcileMeetingWithMembers();
+      broadcast('config', getPublicState());
       return sendJson(res, 200, getPublicState());
     }
 

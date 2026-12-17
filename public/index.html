@@ -35,6 +35,57 @@
     </section>
 
     <section class="panel">
+      <details id="catalogDetails" class="fold-box">
+        <summary class="section-title">
+          API 目录与席位管理（支持 6+ 席）
+          <span id="catalogBadge" class="mini-badge">0</span>
+        </summary>
+        <div id="catalogBody" class="fold-body">
+          <div class="catalog-subhead">已登记 API 渠道（仅记环境变量名，零明文密钥）</div>
+          <div id="providerList" class="catalog-list"></div>
+          <form id="addProviderForm" class="catalog-form">
+            <div class="catalog-row">
+              <select id="provKind" class="select">
+                <option value="codexProviders">Codex 渠道</option>
+                <option value="piProviders">DSH 渠道</option>
+              </select>
+              <input id="provId" type="text" placeholder="渠道 ID（如 relay1）" required />
+            </div>
+            <input id="provName" type="text" placeholder="显示名称（如 第三方网关）" />
+            <input id="provUrl" type="url" placeholder="Base URL（如 https://api.example.com/v1）" required />
+            <input id="provEnv" type="text" placeholder="环境变量名（如 MY_RELAY_API_KEY）" required />
+            <input id="provModels" type="text" placeholder="模型列表（逗号分隔，如 gpt-6.3-astra, gpt-6.2-astra）" />
+            <button class="btn" type="submit">+ 登记 / 更新渠道</button>
+          </form>
+
+          <div class="catalog-subhead" style="margin-top:10px;">实时添加新席位</div>
+          <form id="addSeatForm" class="catalog-form">
+            <div class="catalog-row">
+              <input id="seatId" type="text" placeholder="席位名（如 席位5·中转）" required />
+              <select id="seatRunner" class="select">
+                <option value="codex">codex</option>
+                <option value="dsh">dsh</option>
+                <option value="agy">agy</option>
+                <option value="claude">claude</option>
+              </select>
+            </div>
+            <div class="catalog-row">
+              <input id="seatProvider" type="text" placeholder="绑定渠道 ID（可选，如 relay1）" />
+              <select id="seatSandbox" class="select">
+                <option value="read-only">只读沙箱（推荐中转）</option>
+                <option value="workspace-write">工作区读写</option>
+                <option value="danger-full-access">高权限（仅官方）</option>
+              </select>
+            </div>
+            <input id="seatModel" type="text" placeholder="默认模型（可选，如 gpt-6.3-astra）" />
+            <input id="seatWorkspace" type="text" placeholder="工作区路径（可选，中转建议独立目录）" />
+            <button class="btn" type="submit">+ 立即加入圆桌</button>
+          </form>
+        </div>
+      </details>
+    </section>
+
+    <section class="panel">
       <details id="materialsDetails" class="fold-box">
         <summary class="section-title">
           本场材料包（图片 / 文档）

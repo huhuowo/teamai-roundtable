@@ -10,23 +10,83 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
-import { CONFIG } from './config.mjs';
+import { CONFIG, onConfigChange } from './config.mjs';
 import { discoverCatalogs, refreshAgyCatalog } from './model-discovery.mjs';
 
 // v3.1 配置外置（agentA 2026-12-01）：成员名单、工作区、CLI 位置全部来自 roundtable.config.json（见 config.mjs）。
 // 代码里只保留「每种运行器」的默认能力描述；同一种运行器可以配多个成员。
+
+// v3.2/v3.3：支持自定义 pi-ai / codex provider（来源 roundtable.config.json，支持运行时热更新）。
+// 凭据只存 apiKeyEnv 环境变量名，密钥仅在内存中注入子进程，不落盘、不进事件日志。
+const getPiProviders = () => CONFIG.piProviders || {};
+const getCodexProviders = () => CONFIG.codexProviders || {};
+
+function findPiProviderForModel(model) {
+  for (const [id, provider] of Object.entries(getPiProviders())) {
+    if (provider && Array.isArray(provider.models) && provider.models.some((m) => m && m.id === model)) return { id, provider };
+  }
+  return null;
+}
+
+function piProviderModelIds() {
+  const ids = [];
+  for (const provider of Object.values(getPiProviders())) {
+    if (provider && Array.isArray(provider.models)) for (const m of provider.models) if (m && m.id && !ids.includes(m.id)) ids.push(m.id);
+  }
+  return ids;
+}
+
+/**
+ * 2026-12-17 中转站权限硬隔离策略（纯函数，便于单测）：
+ * 凡走第三方中转（Codex 非 openai provider、DSH 命中 piRoute 或成员声明 isThirdPartyRelay），
+ * 一律禁用 danger-full-access 与共享区跨目录授权，强制降级到 read-only（默认）或 workspace-write。
+ */
+export function resolveSandboxPolicy(def, { piRoute = null, disableSharedDirs = false } = {}) {
+  const isCodexRelay = def?.runner === 'codex' && Boolean(def.modelProvider && def.modelProvider !== 'openai');
+  const isDshRelay = def?.runner === 'dsh' && (Boolean(piRoute) || Boolean(def.piProvider));
+  const isRelay = Boolean(def?.isThirdPartyRelay) || isCodexRelay || isDshRelay;
+  let sandboxMode;
+  if (isRelay) {
+    sandboxMode = def?.sandboxMode === 'workspace-write' ? 'workspace-write' : 'read-only';
+  } else if (def?.sandboxMode === 'read-only' || def?.sandboxMode === 'workspace-write') {
+    sandboxMode = def.sandboxMode;
+  } else {
+    sandboxMode = 'danger-full-access';
+  }
+  const allowSharedDirs = !disableSharedDirs && !isRelay && sandboxMode === 'danger-full-access';
+  return { isRelay, sandboxMode, allowSharedDirs };
+}
+
+function describePermissionSummary(runner, policy, explicitSummary) {
+  if (explicitSummary) return explicitSummary;
+  if (policy.isRelay || policy.sandboxMode !== 'danger-full-access') {
+    const label = policy.sandboxMode === 'workspace-write' ? '仅限当前工作区读写（workspace-write）' : '只读沙盒（read-only）';
+    const relayTag = policy.isRelay ? '第三方中转硬隔离 · ' : '受限沙盒 · ';
+    return `${relayTag}${label}，禁止跨目录读取隐私文件与共享区`;
+  }
+  return RUNNER_DEFAULTS[runner]?.permissionSummary || '';
+}
+
 const RUNNER_DEFAULTS = {
   codex: {
     role: 'Codex CLI', color: '#c084fc',
-    defaultModel: 'gpt-6.2-sol', defaultEffort: 'medium',
-    // 2026-12-01 按本机 Codex 模型目录核对（agentB报）：10 个模型；全部支持 low/medium/high/xhigh/max，两款 Luna 不支持 ultra。
+    defaultModel: 'gpt-6.3-astra', defaultEffort: 'high',
+    // 2026-12-11 按本机 codex-cli 0.177.1 模型目录核对：新增 gpt-6.3-astra 与专属持续模式 persistent（额度充足时重活推荐）；
+    // 两款 Luna 不支持 ultra，非 6.3 型号不支持 persistent。
     modelPresets: [
-      'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
+      'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol',
       'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
       'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
     ],
-    effortPresets: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-    effortExclusions: { 'gpt-6-luna': ['ultra'], 'gpt-5.6-luna': ['ultra'] },
+    effortPresets: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+    effortExclusions: {
+      'gpt-6.2-astra': ['persistent'], 'gpt-6.2-sol': ['persistent'],
+      'gpt-6.1-terra': ['persistent'], 'gpt-6.1-sol': ['persistent'],
+      'gpt-6-astra': ['persistent'], 'gpt-6-sol': ['persistent'],
+      'gpt-6-luna': ['ultra', 'persistent'],
+      'gpt-5.6-sol': ['persistent'], 'gpt-5.6-terra': ['persistent'],
+      'gpt-5.6-luna': ['ultra', 'persistent'],
+    },
     canSwitchModel: true, canSwitchEffort: true,
     permissionSummary: '高权限模式（danger-full-access，可读写本机与共享目录并执行命令）',
   },
@@ -53,17 +113,10 @@ const RUNNER_DEFAULTS = {
   },
 };
 
-export const MEMBERS = Object.fromEntries(CONFIG.members.map(m => [m.id, {
-  ...RUNNER_DEFAULTS[m.runner],
-  badge: m.id.slice(-1),
-  ...m,
-  enabledByDefault: m.enabledByDefault ?? true,
-  available: m.available ?? true,
-}]));
+export const MEMBERS = {};
 
 // 动态目录（2026-12-02）：模型与思考档每次从本机来源重算，CLI 更新后刷新页面即可看到新模型。
 // 来源失败时退回 RUNNER_DEFAULTS 的静态清单，侧栏不会空。
-const runnerOf = (id) => CONFIG.members.find((m) => m.id === id)?.runner;
 const liveCatalogs = { value: null };
 const catalogFor = (runner) => liveCatalogs.value?.[runner];
 
@@ -71,7 +124,7 @@ export function refreshModelCatalogs() {
   try {
     const bins = {};
     for (const m of CONFIG.members) if (m.bin) bins[m.runner] = m.bin;
-    liveCatalogs.value = discoverCatalogs(bins);
+    liveCatalogs.value = discoverCatalogs(bins, piProviderModelIds());
     return liveCatalogs.value;
   } catch {
     return liveCatalogs.value;
@@ -82,8 +135,8 @@ let catalogRefreshing = false;
 export function refreshCatalogIfDue() {
   if (catalogRefreshing || Date.now() < catalogCheckAt) return;
   catalogCheckAt = Date.now() + 60000;
-  const bins = Object.fromEntries(CONFIG.members.filter(m => m.bin).map(m => [m.runner,m.bin]));
-  const next = discoverCatalogs({ ...bins, agy: null });
+  const bins = Object.fromEntries(CONFIG.members.filter(m => m.bin).map(m => [m.runner, m.bin]));
+  const next = discoverCatalogs({ ...bins, agy: null }, piProviderModelIds());
   liveCatalogs.value = { ...next, agy: liveCatalogs.value?.agy ?? next.agy };
   if (bins.agy) {
     catalogRefreshing = true;
@@ -98,39 +151,93 @@ const effortUnion = (runner) => {
   return [...set];
 };
 
-for (const [id, member] of Object.entries(MEMBERS)) {
-  const runner = runnerOf(id);
-  if (!RUNNER_DEFAULTS[runner]) continue;
-  Object.defineProperty(member, 'modelPresets', {
-    enumerable: true,
-    configurable: true,
-    get: () => catalogFor(runner)?.models?.length ? catalogFor(runner).models : RUNNER_DEFAULTS[runner].modelPresets,
-  });
-  Object.defineProperty(member, 'effortPresets', {
-    enumerable: true,
-    configurable: true,
-    get: () => {
-      const union = effortUnion(runner);
-      return union.length ? union : RUNNER_DEFAULTS[runner].effortPresets;
-    },
-  });
-  Object.defineProperty(member, 'effortExclusions', {
-    enumerable: true,
-    configurable: true,
-    get: () => {
-      const cat = catalogFor(runner);
-      const union = effortUnion(runner);
-      const out = {};
-      for (const model of cat?.models || []) {
-        const allowed = cat?.effortsByModel?.[model];
-        if (!allowed?.length) continue;
-        const missing = union.filter((e) => !allowed.includes(e));
-        if (missing.length) out[model] = missing;
-      }
-      return out;
-    },
-  });
+function buildMemberEntry(m) {
+  const baseDef = RUNNER_DEFAULTS[m.runner] || {};
+  const policy = resolveSandboxPolicy(m);
+  const entry = {
+    ...baseDef,
+    badge: m.id.slice(-1),
+    ...m,
+    isThirdPartyRelay: policy.isRelay,
+    sandboxMode: policy.sandboxMode,
+    permissionSummary: describePermissionSummary(m.runner, policy, m.permissionSummary),
+    enabledByDefault: m.enabledByDefault ?? true,
+    available: m.available ?? true,
+  };
+  const runner = m.runner;
+  if (RUNNER_DEFAULTS[runner]) {
+    Object.defineProperty(entry, 'modelPresets', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        if (runner === 'codex' && entry.modelProvider) {
+          const pSpec = getCodexProviders()[entry.modelProvider];
+          const pModels = Array.isArray(pSpec?.models) ? pSpec.models.map((x) => x.id).filter(Boolean) : [];
+          if (pModels.length) {
+            return entry.defaultModel && !pModels.includes(entry.defaultModel)
+              ? [entry.defaultModel, ...pModels]
+              : pModels;
+          }
+        }
+        if (runner === 'dsh' && entry.piProvider) {
+          const pSpec = getPiProviders()[entry.piProvider];
+          const pModels = Array.isArray(pSpec?.models) ? pSpec.models.map((x) => x.id).filter(Boolean) : [];
+          if (pModels.length) {
+            return entry.defaultModel && !pModels.includes(entry.defaultModel)
+              ? [entry.defaultModel, ...pModels]
+              : pModels;
+          }
+        }
+        return catalogFor(runner)?.models?.length ? catalogFor(runner).models : RUNNER_DEFAULTS[runner].modelPresets;
+      },
+    });
+    Object.defineProperty(entry, 'effortPresets', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const union = effortUnion(runner);
+        return union.length ? union : RUNNER_DEFAULTS[runner].effortPresets;
+      },
+    });
+    Object.defineProperty(entry, 'effortExclusions', {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const cat = catalogFor(runner);
+        const union = effortUnion(runner);
+        const out = {};
+        for (const model of cat?.models || []) {
+          const allowed = cat?.effortsByModel?.[model];
+          if (!allowed?.length) continue;
+          const missing = union.filter((e) => !allowed.includes(e));
+          if (missing.length) out[model] = missing;
+        }
+        return out;
+      },
+    });
+  }
+  return entry;
 }
+
+function syncMembersFromConfig() {
+  const nextIds = new Set();
+  for (const m of CONFIG.members || []) {
+    nextIds.add(m.id);
+    MEMBERS[m.id] = buildMemberEntry(m);
+  }
+  for (const k of Object.keys(MEMBERS)) {
+    if (!nextIds.has(k)) delete MEMBERS[k];
+  }
+  catalogCheckAt = 0;
+  try {
+    const bins = Object.fromEntries((CONFIG.members || []).filter((m) => m.bin).map((m) => [m.runner, m.bin]));
+    const next = discoverCatalogs({ ...bins, agy: null }, piProviderModelIds());
+    liveCatalogs.value = { ...next, agy: liveCatalogs.value?.agy ?? next.agy };
+  } catch {}
+}
+
+syncMembersFromConfig();
+onConfigChange(syncMembersFromConfig);
 
 const sharedDirArgs = () => (CONFIG.sharedDir ? ['--add-dir', CONFIG.sharedDir] : []);
 const memberCwd = (def, workingDirectory) => workingDirectory ?? def.workspace ?? undefined;
@@ -191,20 +298,28 @@ function resolveCodexBinary() {
 }
 
 function readDeepSeekKeyInMemory(def) {
+  const key = readDshCredentialInMemory(def, 'DEEPSEEK_API_KEY');
+  if (!key) throw new Error('DSH 凭据文件中未找到 DEEPSEEK_API_KEY');
+  return key;
+}
+
+function readDshCredentialInMemory(def, envName) {
   const credPath = def.credentialsFile || path.join(os.homedir(), '.dsh', '.credentials.yaml');
   if (!fs.existsSync(credPath)) {
     throw new Error('找不到本机 DSH 凭据文件（可在配置里写 credentialsFile）');
   }
   const raw = fs.readFileSync(credPath, 'utf8');
-  const m = raw.match(/^\s*DEEPSEEK_API_KEY\s*:\s*['"]?([^\s'"]+)/m);
-  if (!m) throw new Error('DSH 凭据文件中未找到 DEEPSEEK_API_KEY');
-  return m[1];
+  const esc = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = raw.match(new RegExp(`^\\s*${esc}\\s*:\\s*['"]?([^\\s'"]+)`, 'm'));
+  return m ? m[1] : null;
 }
 
 const DEFAULT_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TIMEOUT_MS) || 600000;
 // 2026-12-02 agentA：任务卡回合（执行/验收）单独放宽到 25 分钟；讨论、核验、盲轮仍走上面的 10 分钟。
+// 2026-12-11 agentC：gpt-6.3-astra 持续模式（effort="persistent"）默认放宽到 60 分钟防半途截断，显式 timeoutMs 仍优先。
 // 无进展提醒另由 progress-summary.mjs 的 120 秒静默阈值负责，这里只管总上限。
 export const TASK_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_TASK_TIMEOUT_MS) || 1500000;
+export const PERSISTENT_TURN_TIMEOUT_MS = Number(process.env.ROUNDTABLE_PERSISTENT_TIMEOUT_MS) || 3600000;
 
 /**
  * 起子进程并收集输出。
@@ -626,6 +741,12 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
     '需要引用时先读取原文，不要猜内容，也不要向用户要路径。',
   ] : [];
 
+  const memberDef = MEMBERS[member];
+  const isRestrictedSeat = Boolean(memberDef?.isThirdPartyRelay) || (memberDef?.sandboxMode && memberDef.sandboxMode !== 'danger-full-access');
+  const permissionLine = isRestrictedSeat
+    ? `4. 权限与隐私硬隔离底线：你当前席位处于受限沙盒（${memberDef?.sandboxMode || 'read-only'}，第三方中转硬隔离），**严禁读取、搜索或外传任何隐私目录、凭据文件、个人日记、.env 或 cookies.txt**；仅围绕本场议题与授权工作区发言或操作。`
+    : '4. 权限与协作底线：本场会议已开放接近完全权限（可读写文件、查资料、跑命令与脚本验证）。平时纯讨论直接发言即可；需要查证或用户让你动手改文件、跑测试、写共享区时可以直接执行并汇报路径与结果。仍须守住底线：绝不外泄凭据/密钥/私聊，不越界改动他人私有工作区，修改共享区公共文件前注意对齐避免覆盖。';
+
   if (!isResume) {
     const bounded = formatBoundedMessages(messages);
     const transcript = bounded.text || '（尚无前置发言，由你开场）';
@@ -639,7 +760,7 @@ export function buildMeetingPrompt({ member, topic, automaticTopic = '', activeM
       `1. 保持你本人的语气、性格与独立判断，用自然中文直接发言，控制在 ${LEN_HINT}左右，观点鲜明、不客套、不复读别人原话。`,
       `2. ${modeNote}`,
       '3. 如果你觉得前面已经说透、此刻没有新观点需要补充，请只回复 `[PASS]`。',
-      '4. 权限与协作底线：本场会议已开放接近完全权限（可读写文件、查资料、跑命令与脚本验证）。平时纯讨论直接发言即可；需要查证或用户让你动手改文件、跑测试、写共享目录时可以直接执行并汇报路径与结果。仍须守住底线：绝不外泄凭据/密钥/私聊，不越界改动他人私有工作区，修改共享目录公共文件前注意对齐避免覆盖。',
+      permissionLine,
       '',
       decisionHint,
       '当前群聊记录：',
@@ -915,9 +1036,8 @@ export async function runMemberTurn({
   onEvent = null,
   turnId = null,
   requireSessionProof = false,
+  disableSharedDirs = false,
 }) {
-  // 显式传入优先；否则任务卡回合 25 分钟，其余 10 分钟
-  const timeoutMs = explicitTimeoutMs ?? ((turnKind === 'task' || turnKind === 'engineering') ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS);
   const started = Date.now();
   const def = MEMBERS[member];
   function confirmTurn(code, parsed) {
@@ -927,13 +1047,29 @@ export async function runMemberTurn({
   }
   if (!def || !def.available) throw new Error(`暂不支持该成员: ${member}`);
   const emit = createEventEmitter(member, onEvent, turnId);
+  const extraSharedDirs = disableSharedDirs ? [] : sharedDirArgs();
+  if (turnKind === 'verify') emit('note', { kind: 'audit_start' });
 
   const chosenModel = (model && String(model).trim()) || def.defaultModel;
   const chosenEffort = (effort && String(effort).trim()) || def.defaultEffort;
+  // 显式传入优先；否则持续模式（persistent）60 分钟、任务卡/重工程 25 分钟，其余 10 分钟
+  const baseTimeoutMs = (turnKind === 'task' || turnKind === 'engineering') ? TASK_TURN_TIMEOUT_MS : DEFAULT_TURN_TIMEOUT_MS;
+  const timeoutMs = explicitTimeoutMs ?? (chosenEffort === 'persistent' ? Math.max(baseTimeoutMs, PERSISTENT_TURN_TIMEOUT_MS) : baseTimeoutMs);
 
   if (def.runner === 'codex') {
     const bin = def.bin || resolveCodexBinary();
+    const policy = resolveSandboxPolicy(def, { disableSharedDirs });
     const extraFlags = [];
+    if (def.modelProvider) {
+      extraFlags.push('-c', `model_provider="${def.modelProvider}"`);
+      const pSpec = getCodexProviders()[def.modelProvider];
+      if (pSpec && def.modelProvider !== 'openai') {
+        if (pSpec.displayName) extraFlags.push('-c', `model_providers.${def.modelProvider}.name=${JSON.stringify(pSpec.displayName)}`);
+        if (pSpec.baseURL) extraFlags.push('-c', `model_providers.${def.modelProvider}.base_url=${JSON.stringify(pSpec.baseURL)}`);
+        if (pSpec.wireApi) extraFlags.push('-c', `model_providers.${def.modelProvider}.wire_api=${JSON.stringify(pSpec.wireApi)}`);
+        if (pSpec.apiKeyEnv) extraFlags.push('-c', `model_providers.${def.modelProvider}.env_key=${JSON.stringify(pSpec.apiKeyEnv)}`);
+      }
+    }
     if (chosenModel && chosenModel !== 'default') {
       extraFlags.push('-m', chosenModel);
     }
@@ -941,47 +1077,75 @@ export async function runMemberTurn({
       extraFlags.push('-c', `model_reasoning_effort="${chosenEffort}"`);
     }
     // 2026-12-06 agentD实测：-c service_tier="fast" 会落成 thread_settings.service_tier="priority"，
-    // 即官方快速档（更快、额度消耗更高），所以按席位开关，不设默认。
-    if (fast === true) {
+    // 即官方快速档（6.3-astra 为 2x、旧版 1.5x，更快且额度消耗更高），仅官方席位允许开关。
+    if (fast === true && !policy.isRelay) {
       extraFlags.push('-c', 'service_tier="fast"');
     }
-    // Pass shared permissions on exec before the resume subcommand.
-    const sandboxArgs = [...sharedDirArgs(), '--skip-git-repo-check', '-s', 'danger-full-access'];
+    // 中转站硬隔离：严禁给第三方中转席位 danger-full-access 或 --add-dir 共享区
+    const codexSharedDirs = policy.allowSharedDirs ? sharedDirArgs() : [];
+    const sandboxArgs = [...codexSharedDirs, '--skip-git-repo-check', '-s', policy.sandboxMode];
+    let isolatedCwd = null;
+    const effectiveCwd = memberCwd(def, workingDirectory) || (policy.isRelay ? (isolatedCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'roundtable-relay-cwd-'))) : undefined);
     const args = sessionId
       ? ['exec', ...sandboxArgs, ...extraFlags, 'resume', sessionId, '--json', '-']
-      : ['exec', '--json', ...(memberCwd(def, workingDirectory) ? ['-C', memberCwd(def, workingDirectory)] : []), ...sandboxArgs, ...extraFlags, '-'];
-    const { code, stdout } = await spawnWithControl(bin, args, {
-      cwd: memberCwd(def, workingDirectory),
-      stdinText: prompt,
-      timeoutMs,
-      signal,
-      onSpawn: (child) => emit('note', { kind: 'process', pid: child.pid }),
-      onLine: makeCodexLineWatcher(emit),
-    });
-    const parsed = parseCodexJsonl(stdout);
-    confirmTurn(code, parsed);
-    if (code !== 0 || !parsed.text) {
-      throw new Error(code === 0 ? `${member} CLI 未返回正文` : `${member} CLI 运行失败（退出码 ${code}）`);
+      : ['exec', '--json', ...(effectiveCwd ? ['-C', effectiveCwd] : []), ...sandboxArgs, ...extraFlags, '-'];
+    try {
+      const { code, stdout } = await spawnWithControl(bin, args, {
+        cwd: effectiveCwd,
+        stdinText: prompt,
+        timeoutMs,
+        signal,
+        onSpawn: (child) => emit('note', { kind: 'process', pid: child.pid }),
+        onLine: makeCodexLineWatcher(emit),
+      });
+      const parsed = parseCodexJsonl(stdout);
+      confirmTurn(code, parsed);
+      if (turnKind === 'verify') emit('note', { kind: 'audit_end', code });
+      if (code !== 0 || !parsed.text) {
+        throw new Error(code === 0 ? `${member} CLI 未返回正文` : `${member} CLI 运行失败（退出码 ${code}）`);
+      }
+      return {
+        member,
+        model: chosenModel,
+        effort: chosenEffort,
+        sessionId: parsed.sessionId || sessionId,
+        resumed: Boolean(sessionId),
+        text: parsed.text,
+        usage: parsed.usage,
+        context: readCodexContextUsage(parsed.sessionId || sessionId),
+        elapsedMs: Date.now() - started,
+      };
+    } finally {
+      if (isolatedCwd) {
+        try { fs.rmSync(isolatedCwd, { recursive: true, force: true }); } catch {}
+      }
     }
-    return {
-      member,
-      model: chosenModel,
-      effort: chosenEffort,
-      sessionId: parsed.sessionId || sessionId,
-      resumed: Boolean(sessionId),
-      text: parsed.text,
-      usage: parsed.usage,
-      context: readCodexContextUsage(parsed.sessionId || sessionId),
-      elapsedMs: Date.now() - started,
-    };
   }
 
   if (def.runner === 'dsh') {
     const nodeBin = def.nodeBin || process.execPath;
     const dshBin = def.bin;
     if (!dshBin) throw new Error(`${member}：配置里缺少 DSH 的 bin（lib/bin.js 路径）`);
-    const apiKey = readDeepSeekKeyInMemory(def);
-    const env = { ...process.env, DEEPSEEK_API_KEY: apiKey, DSH_PERMISSION_MODE: 'danger-full-access' };
+    const piProviders = getPiProviders();
+    const piRoute = findPiProviderForModel(chosenModel)
+      || (def.piProvider && piProviders[def.piProvider] ? { id: def.piProvider, provider: piProviders[def.piProvider] } : null);
+    const policy = resolveSandboxPolicy(def, { piRoute, disableSharedDirs });
+    let credentialEnv;
+    if (piRoute) {
+      const keyEnv = piRoute.provider.apiKeyEnv || 'RELAY_API_KEY';
+      let apiKey = null;
+      try { apiKey = readDshCredentialInMemory(def, keyEnv); } catch {}
+      if (!apiKey && typeof process.env[keyEnv] === 'string' && process.env[keyEnv].trim()) {
+        apiKey = process.env[keyEnv].trim();
+      }
+      if (!apiKey) throw new Error(`未在 DSH 凭据文件或系统环境变量中找到 ${keyEnv}`);
+      credentialEnv = { [keyEnv]: apiKey };
+    } else {
+      credentialEnv = { DEEPSEEK_API_KEY: readDeepSeekKeyInMemory(def) };
+    }
+    // 中转站硬隔离：DSH 命中第三方 piRoute 或受限席位时严禁给 danger-full-access，且清掉官方 DEEPSEEK_API_KEY 防泄密
+    const env = { ...process.env, ...credentialEnv, DSH_PERMISSION_MODE: policy.sandboxMode };
+    if (piRoute) delete env.DEEPSEEK_API_KEY;
     delete env.DSH_WEB_URL;
     // argv 硬门限：dsh 的 prompt 只能走命令行，超长会以「文件名或扩展名太长」静默失败
     const shrunk = shrinkPromptForArgv(prompt);
@@ -993,9 +1157,13 @@ export async function runMemberTurn({
     const selectionDir = fs.mkdtempSync(path.join(os.tmpdir(), 'roundtable-model-'));
     const overlay = path.join(selectionDir, 'selection.yml');
     try {
-      const config = { provider: 'deepseek-official', model: chosenModel };
+      const config = { provider: piRoute ? piRoute.id : 'deepseek-official', model: chosenModel };
       if (!['-', 'default'].includes(chosenEffort)) config.reasoningEffort = chosenEffort;
-      fs.writeFileSync(overlay, JSON.stringify([{id:'agent-default-model',config}]));
+      // piProviders：把自定义 provider（模型列表/接口地址/密钥环境变量名）作为 llm-pi-ai overlay
+      // 一并传给 headless profile；官方模型仍走 deepseek-official，互不影响。
+      const patchesPayload = [{ id: 'agent-default-model', config }];
+      if (Object.keys(piProviders).length) patchesPayload.push({ id: 'llm-pi-ai', config: { providers: piProviders } });
+      fs.writeFileSync(overlay, JSON.stringify(patchesPayload));
       const args = sessionId
         ? [dshBin, '--profile', 'headless', '--patch', overlay, '--json', '--session-id', sessionId, '--', dshPrompt]
         : [dshBin, '--profile', 'headless', '--patch', overlay, '--json', '--', dshPrompt];
@@ -1030,6 +1198,7 @@ export async function runMemberTurn({
       });
       const parsed = parseDshJsonl(stdout, requireSessionProof);
       confirmTurn(code, parsed);
+      if (turnKind === 'verify') emit('note', { kind: 'audit_end', code });
       if (code !== 0 && !parsed.text) {
         throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
       }
@@ -1059,7 +1228,7 @@ export async function runMemberTurn({
       '--model', chosenModel,
       ...(['default', '-'].includes(chosenEffort) ? [] : ['--effort', chosenEffort]),
       '--dangerously-skip-permissions',
-      ...sharedDirArgs(),
+      ...extraSharedDirs,
       '--output-format', 'stream-json',
     ];
     const args = sessionId
@@ -1098,6 +1267,7 @@ export async function runMemberTurn({
     });
     const parsed = parseAgyJson(stdout);
     confirmTurn(code, parsed);
+    if (turnKind === 'verify') emit('note', { kind: 'audit_end', code });
     if (code !== 0 && !parsed.text) {
       throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || stdout).slice(-400)}`);
     }
@@ -1133,7 +1303,7 @@ export async function runMemberTurn({
       '--include-partial-messages',
       '--permission-mode', 'acceptEdits',
       '--allowedTools', 'Read,Write,Edit,Glob,Grep,PowerShell,Bash,WebSearch,WebFetch,Agent,Task',
-      ...sharedDirArgs(),
+      ...extraSharedDirs,
       '--agents', JSON.stringify(ROUNDTABLE_CLAUDE_AGENTS),
       '--settings', JSON.stringify(ROUNDTABLE_CLAUDE_SETTINGS),
       '--append-system-prompt', ROUNDTABLE_CLAUDE_APPEND,
@@ -1156,6 +1326,7 @@ export async function runMemberTurn({
     });
     const parsed = parseClaudeJson(stdout);
     confirmTurn(code, parsed);
+    if (turnKind === 'verify') emit('note', { kind: 'audit_end', code });
     if (!parsed.text && claudeState.texts.length) parsed.text = claudeState.texts.join('\n\n').trim();
     if ((code !== 0 || parsed.isError) && !parsed.text) {
       throw new Error(`${member} CLI 退出码 ${code}: ${(stderr || '').slice(-400) || '无正文输出'}`);

@@ -9,8 +9,20 @@ import { execFile, execFileSync } from 'node:child_process';
 
 const FALLBACK = {
   codex: {
-    models: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
-    effortsByModel: {},
+    models: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna'],
+    effortsByModel: {
+      'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+      'gpt-6.2-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6.1-terra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6.1-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
+      'gpt-5.6-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-5.6-terra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      'gpt-5.6-luna': ['low', 'medium', 'high', 'xhigh', 'max'],
+    },
   },
   agy: {
     models: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon'],
@@ -43,6 +55,12 @@ function codexCatalog() {
     models.push(slug);
     const levels = (m.supported_reasoning_levels || []).map((x) => x.effort).filter(Boolean);
     if (levels.length) effortsByModel[slug] = levels;
+  }
+  // 2026-12-11 agentC实测：codex-cli 0.177.1 已正式可用 gpt-6.3-astra + persistent，但本机 models_cache.json
+  // 偶发被后台刷新回退至旧列表；这里保底并入已实测的 6.3-astra 条目，防侧栏下拉项闪烁消失。
+  if (models.length && !models.includes('gpt-6.3-astra')) {
+    models.unshift('gpt-6.3-astra');
+    effortsByModel['gpt-6.3-astra'] = [...FALLBACK.codex.effortsByModel['gpt-6.3-astra']];
   }
   return models.length ? { models, effortsByModel } : null;
 }
@@ -114,10 +132,16 @@ function dshCatalog(bin) {
   return models.length ? {models,effortsByModel:Object.fromEntries(models.map(id=>[id,efforts]))} : null;
 }
 
-export function discoverCatalogs(bins = {}) {
+export function discoverCatalogs(bins = {}, extraModels = []) {
   const out = { ...FALLBACK };
   try { out.claude = claudeCatalog() || out.claude; } catch {}
   try { out.dsh = dshCatalog(bins.dsh) || out.dsh; } catch {}
+  // v3.2：把 roundtable.config.json piProviders 的自定义模型并入 dsh 可选列表
+  if (Array.isArray(extraModels) && extraModels.length && out.dsh?.models) {
+    const models = [...out.dsh.models];
+    for (const id of extraModels) if (id && !models.includes(id)) models.push(id);
+    out.dsh = { models, effortsByModel: { ...out.dsh.effortsByModel } };
+  }
   try { const c = codexCatalog(); if (c) out.codex = c; } catch { /* 保持默认 */ }
   try { const a = agyCatalog(bins.agy); if (a) out.agy = a; } catch { /* 保持默认 */ }
   return out;
